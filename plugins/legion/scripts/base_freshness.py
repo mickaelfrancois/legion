@@ -18,13 +18,18 @@ main (RETEX 184b947a61da / fbfda4e506b1) :
 
 Le cœur de décision (`_classify`) est **pur** : il ne touche ni git ni le disque, donc
 il est couvert par `--self-test` de façon **hermétique** (aucune dépendance au repo hôte
-— le script est appelé depuis n'importe quel repo cible, toute stack). Les appels git
+— le script est appelé depuis n'importe quel repo cible, toute stack). Les appels git, eux, sont
+couverts sur un dépôt jetable (dossier temporaire, config git globale/système neutralisée ;
+ignoré si git est absent). Les appels git
 (`_behind_count`, `_tree_delta_empty`, `_delta_files`, `_default_branch`) sont isolés ;
 toute erreur git dégrade vers **regate** (le choix sûr : en cas de doute, on re-gate).
 
 `--touched` = les fichiers de la slice (lus de `build-report.md` par l'orchestrateur).
 Le script compare l'**intersection des chemins** ; les dépendances transitives (« le
 delta touche un fichier dont la slice dépend ») restent au jugement de l'orchestrateur.
+Le delta est lu avec `--no-renames -z` (un renommage amont liste l'ancien et le nouveau chemin ;
+chemins non ASCII bruts). Un `--touched` absolu est ramené à la racine du dépôt ; hors du dépôt,
+il dégrade en **regate**.
 
 Usage :
     python base_freshness.py --touched <f1> <f2> … [--default-branch <name>] [--repo <path>]
@@ -37,9 +42,10 @@ Sortie : un objet JSON sur stdout
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 def _run_git(args: list[str], repo: str) -> tuple[int, str]:
@@ -85,10 +91,49 @@ def _tree_delta_empty(default: str, repo: str) -> bool:
 
 
 def _delta_files(default: str, repo: str) -> list[str]:
-    rc, out = _run_git(["diff", "--name-only", "HEAD", f"origin/{default}"], repo)
+    """Fichiers du delta de base. `--no-renames` : un renommage amont liste l'ancien ET
+    le nouveau chemin (sinon seul le nouveau apparaît et un fichier touché renommé
+    passerait pour disjoint). `-z` : chemins bruts séparés par NUL, sans la mise entre
+    guillemets / échappement octal de git pour les chemins non ASCII (accents)."""
+    rc, out = _run_git(["diff", "--name-only", "--no-renames", "-z",
+                        "HEAD", f"origin/{default}"], repo)
     if rc != 0:
         raise RuntimeError("git diff --name-only a échoué")
-    return [line for line in out.splitlines() if line.strip()]
+    return [p for p in out.split("\0") if p.strip()]
+
+
+def _repo_toplevel(repo: str) -> str | None:
+    rc, out = _run_git(["rev-parse", "--show-toplevel"], repo)
+    return out.strip() if rc == 0 and out.strip() else None
+
+
+def _relativize(touched: list[str], toplevel: str | None) -> tuple[list[str], list[str]]:
+    """Ramène les `--touched` absolus à des chemins relatifs à la racine du dépôt.
+    Retourne (chemins utilisables, chemins absolus non relativisables). Un chemin absolu
+    hors du dépôt (ou racine inconnue) est rendu dans la 2e liste : l'appelant dégrade
+    alors en regate (disjonction impossible à prouver)."""
+    ok: list[str] = []
+    bad: list[str] = []
+    root = os.path.realpath(toplevel) if toplevel else None
+    for t in touched:
+        s = str(t).replace("\\", "/").strip()
+        if not (os.path.isabs(s) or PureWindowsPath(s).is_absolute()):
+            ok.append(t)
+            continue
+        if root is None:
+            bad.append(t)
+            continue
+        try:
+            rel = os.path.relpath(os.path.realpath(s), root)
+        except ValueError:  # autre lecteur Windows
+            bad.append(t)
+            continue
+        rel = rel.replace(os.sep, "/")
+        if rel == ".." or rel.startswith("../") or rel == ".":
+            bad.append(t)
+        else:
+            ok.append(rel)
+    return ok, bad
 
 
 def _norm(path: str) -> str:
@@ -143,7 +188,14 @@ def analyze(touched: list[str], repo: str, explicit_default: str | None) -> dict
             return _classify(0, True, [], touched)
         empty = _tree_delta_empty(default, repo)
         delta = [] if empty else _delta_files(default, repo)
-        return _classify(behind, empty, delta, touched)
+        rel_touched, unresolved = _relativize(touched, _repo_toplevel(repo))
+        if unresolved and not empty:
+            return {**_classify(behind, empty, delta, rel_touched), "verdict": "regate",
+                    "intersection": [],
+                    "reason": (f"--touched absolu hors du dépôt ou non relativisable "
+                               f"({', '.join(unresolved)}) : disjonction impossible à "
+                               f"prouver, re-gate par sécurité.")}
+        return _classify(behind, empty, delta, rel_touched)
     except (RuntimeError, ValueError) as exc:
         return {"verdict": "regate", "behind": None, "tree_delta_empty": None,
                 "base_delta": [], "intersection": [],
@@ -179,6 +231,64 @@ def main() -> int:
     return 0
 
 
+def _t_real_git_delta() -> None:
+    """Audit 2026-12-01 (B2) : sur un vrai dépôt jetable, un fichier touché renommé en
+    amont, un chemin accentué modifié en amont et un `--touched` absolu donnent regate
+    (avant : waive_disjoint). Ignoré proprement si git est absent."""
+    import shutil
+    import tempfile
+    if shutil.which("git") is None:
+        return
+    accent = "src/Cl" + chr(0xE9) + ".cs"  # construit à l'exécution (pas de littéral non ASCII)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")  # ni config globale ni système
+    g = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main",
+         "-c", "commit.gpgsign=false"]
+    with tempfile.TemporaryDirectory() as tmp:
+        def git(*a: str) -> None:
+            subprocess.run(["git", *g, *a], check=True, capture_output=True, env=env,
+                           stdin=subprocess.DEVNULL, timeout=60)
+        origin = os.path.join(tmp, "origin.git")
+        up = os.path.join(tmp, "up")
+        work = os.path.join(tmp, "work")
+        try:
+            git("init", "-q", "--bare", origin)
+            git("clone", "-q", origin, up)
+            os.makedirs(os.path.join(up, "src"))
+            for rel, txt in (("src/A.cs", "a\n"), (accent, "e\n"), ("README.md", "x\n")):
+                with open(os.path.join(up, rel), "w", encoding="utf-8") as fh:
+                    fh.write(txt)
+            git("-C", up, "add", "-A")
+            git("-C", up, "commit", "-q", "-m", "base")
+            git("-C", up, "branch", "-M", "main")
+            git("-C", up, "push", "-q", "origin", "main")
+            git("clone", "-q", "-b", "main", origin, work)
+            git("-C", up, "mv", "src/A.cs", "src/B.cs")
+            with open(os.path.join(up, accent), "a", encoding="utf-8") as fh:
+                fh.write("e2\n")
+            git("-C", up, "commit", "-q", "-am", "move")
+            git("-C", up, "push", "-q", "origin", "main")
+            git("-C", work, "fetch", "-q", "origin")
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"SKIP: _t_real_git_delta (git inutilisable : {type(exc).__name__})",
+                  file=sys.stderr)
+            return
+        delta = _delta_files("main", work)
+        assert "src/A.cs" in delta and "src/B.cs" in delta and accent in delta, delta
+        for touched in (["src/A.cs"], [accent], [os.path.join(work, "src", "B.cs")]):
+            r = analyze(touched, work, "main")
+            assert r["verdict"] == "regate", (touched, r)
+        # absolu hors du dépôt -> regate (dégradation sûre)
+        r = analyze([os.path.join(tmp, "ailleurs.cs")], work, "main")
+        assert r["verdict"] == "regate", r
+        # contrôle : fichier réellement disjoint -> waive_disjoint
+        r = analyze(["README.md"], work, "main")
+        assert r["verdict"] == "waive_disjoint", r
+        r = analyze([os.path.join(work, "README.md")], work, "main")
+        assert r["verdict"] == "waive_disjoint", r
+
+
 def _self_test() -> int:
     # behind == 0 -> fresh (prime sur tout le reste)
     assert _classify(0, False, [], [])["verdict"] == "fresh"
@@ -199,6 +309,7 @@ def _self_test() -> int:
     # analyze : branche par défaut non résolvable -> regate (dégradation sûre)
     deg = analyze(["src/A.cs"], "/chemin/inexistant/xyz", None)
     assert deg["verdict"] == "regate", deg
+    _t_real_git_delta()
     print("OK: base_freshness self-test passed", file=sys.stderr)
     return 0
 
