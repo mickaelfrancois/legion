@@ -41,8 +41,18 @@ est **agnostique de la techno** de l'UI.
 
 **Chemin** : `~/.claude/legion/fleet.d/` (soit `%USERPROFILE%\.claude\legion\fleet.d\`
 sous Windows). La variable d'environnement `LEGION_FLEET`, si définie, donne
-l'emplacement de base (son dossier parent) — l'UI doit la respecter et en dériver
-`…/fleet.d/`.
+l'emplacement de base — l'UI doit la respecter et en dériver `…/fleet.d/` (et le
+journal RETEX `…/plugin-retex.jsonl`). Règle unique, appliquée à l'identique par le
+hook, les scripts (`scripts/fleet_paths.py`) et l'UI (`LegionPaths.cs`) :
+
+| Valeur de `LEGION_FLEET` | Base retenue |
+|---|---|
+| absente ou vide | `~/.claude/legion` |
+| un dossier (forme **canonique**), ex. `D:/legion-test` | la valeur elle-même |
+| se termine par `.json` (casse ignorée ; **compat** : ancien chemin du fichier `fleet.json`) | son dossier parent |
+| contient un glob `*`, `?`, `[` (**compat** : ancien motif d'`eval.py`, ex. `<base>/fleet.d/*.json`) | premier ancêtre sans glob, privé d'un `fleet.d` final ; `eval.py` lit le motif tel quel |
+
+La décision porte sur le **suffixe**, jamais sur l'existence du chemin.
 
 **Structure** : un fichier `<sha1>.json` **par battle** (le nom est opaque ; ne pas
 le parser — l'identité est dans le contenu). Pour obtenir la liste des battles, l'UI
@@ -251,7 +261,7 @@ extrait du verdict (lu dans le `gate-*.md`) quand `battle_status == "blocked"`.
 ## 6. Démarche minimale d'une v1
 
 1. Lire tous les shards `fleet.d/*.json` et les agréger (base via `LEGION_FLEET` si
-   défini). Dossier absent/vide → « aucune battle suivie ».
+   défini, règle du §2). Dossier absent/vide → « aucune battle suivie ».
 2. Liste filtrable : une ligne par battle (`repo`, `title`/`ticket`, frise de phase
    via `phase`/`status`, badge `battle_status`, lien `pr_url`, **coût `tokens_total`
    et `skills`** depuis le shard).

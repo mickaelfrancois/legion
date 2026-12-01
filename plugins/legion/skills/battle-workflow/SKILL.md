@@ -414,7 +414,7 @@ worktree lance le lot parallèle : `fan_in.py base|apply|cleanup` portent `--bat
 une battle `autonomous` ré-enchaîne depuis la phase pending. Un champ `run` absent
 (battle antérieure à la feature) → comportement `autonomous` par défaut.
 
-Global — `~/.claude/legion/`: `fleet.d/` (cross-repo battle index, one JSON shard
+Global — `~/.claude/legion/` (base overridable via `$LEGION_FLEET`, see `docs/ui-integration.md` §2): `fleet.d/` (cross-repo battle index, one JSON shard
 per battle, read by `/fleet` and any UI; concurrency-safe — one file per battle, no
 shared index, so parallel Claude sessions never overwrite each other). One Claude
 session = one repo; the fleet makes battles observable and resumable, it does not
