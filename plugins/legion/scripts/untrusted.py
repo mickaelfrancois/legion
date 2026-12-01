@@ -85,8 +85,17 @@ _LINKDEF_RE = re.compile(
     r"(?:(?:[ \t]+|[ \t]*\n[ \t]*)"                                  # titre facultatif
     r"(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?"
     r"[ \t]*(?=\n|\Z)", re.S)
-_ATTR_SRC = r"""(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)"""
-_INLINE_TAG_RE = re.compile(r"<[A-Za-z][A-Za-z0-9-]*" + _ATTR_SRC + r"*\s*/?>|</[A-Za-z][A-Za-z0-9-]*\s*>")
+# Grammaire de balise de cmark : espaces [ \t\n\v\f\r], valeur non quotee sans espace ni "'=<>` NUL.
+_CM_WS = r"[ \t\n\x0b\x0c\r]"
+_ATTR_SRC = (r"(?:" + _CM_WS + r"+[A-Za-z_:][A-Za-z0-9_.:-]*(?:" + _CM_WS + r"*=" + _CM_WS
+             + r"*(?:[^ \t\n\x0b\x0c\r\"'=<>`\x00]+|'[^']*'|\"[^\"]*\"))?)")
+_INLINE_TAG_RE = re.compile(r"<[A-Za-z][A-Za-z0-9-]*" + _ATTR_SRC + r"*" + _CM_WS + r"*/?>|</[A-Za-z][A-Za-z0-9-]*"
+                            + _CM_WS + r"*>")
+# Balise en ligne connue, complete, suivie de texte : seul cas ou une ligne `<lettre` est
+# certainement un paragraphe (ni type 6, ni type 7 qui exige la balise seule sur la ligne).
+_INLINE_NAMES_RE = re.compile(
+    r"</?(?:a|abbr|b|bdi|bdo|br|cite|code|data|del|dfn|em|i|img|ins|kbd|mark|q|s|samp|small|"
+    r"span|strong|sub|sup|time|u|var|wbr)(?=[ \t\n\x0b\x0c\r/>])", re.I)
 _HTML_RAW_START_RE = re.compile(r"<(?:script|pre|style|textarea)(?=[\s>]|$)", re.I)
 _HTML_BLOCK6_RE = re.compile(
     r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
@@ -152,7 +161,12 @@ def _html_start(rest: str) -> str | None:
     m = _HTML_RAW_START_RE.match(rest)
     if m:
         return "</" + m.group(0)[1:].lower() + ">"
-    if _HTML_BLOCK6_RE.match(rest) or _INLINE_TAG_RE.fullmatch(rest.rstrip(" \t")):
+    if re.match(r"</?[A-Za-z]", rest):
+        # Fail-safe : tout `<` + lettre ou `/` est un bloc HTML possible, sauf balise en ligne
+        # connue, complete (grammaire cmark) et suivie de texte sur la meme ligne.
+        tag = _INLINE_TAG_RE.match(rest) if _INLINE_NAMES_RE.match(rest) else None
+        if tag and not _HTML_BLOCK6_RE.match(rest) and rest[tag.end():].strip(" \t"):
+            return None
         return ""
     return None
 
@@ -452,18 +466,16 @@ def _scan_text(text: str, s: int, e: int, spans: list, code: list, trusted) -> N
                 k += 1
             if close > i + 2:
                 spans.append((i + 2, close, "image_alt"))
-            if close >= 0:
-                unsure = True
-                i = close
-                continue
+            # Jamais de saut : un `<!--`, `<?`, `<!` ou une balise ouverts DANS les crochets ont la
+            # precedence (HTML brut) et peuvent finir au-dela ; la branche `<` les traite.
+            unsure = True
+            i += 2
+            continue
         if c == "]" and i + 1 < e and text[i + 1] in "([:":
             unsure = True
             m = _LINK_TAIL_RE.match(text, i, e) if text[i + 1] == "(" else None
-            if m:
-                if m.group(1):                      # titre de lien en ligne : infobulle invisible
-                    spans.append((m.start(1), m.end(1), "link_title"))
-                i = m.end()
-                continue
+            if m and m.group(1):                    # titre de lien en ligne : infobulle invisible
+                spans.append((m.start(1), m.end(1), "link_title"))
         i += 1
 
 
@@ -1067,6 +1079,12 @@ def _self_test() -> int:
         "<b>x</b> y\n<!-- " + secret + " -->\n",
         "```\nfoo\n```\r<!-- " + secret + " -->\n```\n",                    # `\r` seul = fin de ligne
         "`a`\r<!-- " + secret + " -->\n",
+        "![a <!-- ](x) " + secret + " --> fin\n",                           # HTML brut ouvert dans l'alt
+        "![a <?](x) " + secret + " ?> fin\n",
+        "[t](u \"a <!-- \") " + secret + " --> fin\n",                      # ... dans le titre de lien
+        "[a <b title=\"](x) " + secret + "\">ok</b>\n",                     # balise ouverte dans les crochets
+        "<span title=a" + chr(0xA0) + "b>\n```\n<!-- " + secret + " -->\n```\n",  # valeur non quotee cmark
+        "<foo bar=a`b>\n```\n<!-- " + secret + " -->\n```\n",              # balise inconnue : bloc HTML possible
         "~~~\r<!-- vu -->\r~~~\r\r<!-- " + secret + " -->\n",               # clôture en `\r` : code puis caché
     )
     for body in adverse:
