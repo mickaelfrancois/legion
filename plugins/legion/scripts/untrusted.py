@@ -54,6 +54,8 @@ KIND_LABELS = {
     "cdata": "section(s) CDATA",
     "html_attribute": "attribut(s) de balise HTML",
     "link_definition": "définition(s) de lien (invisibles au rendu)",
+    "image_alt": "texte(s) alternatif(s) d'image markdown",
+    "link_title": "titre(s) de lien en ligne (infobulle)",
     "zero_width": "caractère(s) de largeur nulle",
     "bidi": "caractère(s) de contrôle bidirectionnel",
     "tag": "caractère(s) « tag » Unicode",
@@ -86,7 +88,18 @@ _LINKDEF_RE = re.compile(
 _ATTR_SRC = r"""(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)"""
 _INLINE_TAG_RE = re.compile(r"<[A-Za-z][A-Za-z0-9-]*" + _ATTR_SRC + r"*\s*/?>|</[A-Za-z][A-Za-z0-9-]*\s*>")
 _HTML_RAW_START_RE = re.compile(r"<(?:script|pre|style|textarea)(?=[\s>]|$)", re.I)
+_HTML_BLOCK6_RE = re.compile(
+    r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
+    r"details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
+    r"h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|"
+    r"optgroup|option|p|param|search|section|source|summary|table|tbody|td|tfoot|th|thead|"
+    r"title|tr|track|ul)(?=[ \t>]|/>|$)", re.I)
 _KEPT_ATTRS = frozenset({"href", "src"})
+_URLISH_RE = re.compile(r"[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]{0,2048}")   # valeur href/src gardee
+# Lien / image en ligne : `](` destination [titre] `)` ; le titre (infobulle) est invisible.
+_LINK_TAIL_RE = re.compile(
+    r"\]\([ \t]*\n?[ \t]*(?:<[^<>\n]*>|[^\s()<]*(?:\([^\s()]*\)[^\s()<]*)*)"
+    r"(?:[ \t]*\n?[ \t]*(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*\n?[ \t]*\)", re.S)
 _TAG_WS = " \t\n\r\f"
 
 # --------------------------------------------------------------------------- #
@@ -124,7 +137,10 @@ def _add(found: dict, kind: str, line: int) -> None:
 
 def _html_start(rest: str) -> str | None:
     """Fin d'un bloc HTML qui commence par `rest` : chaine de fin (types 1-5), `""` (types 6-7 :
-    jusqu'a une ligne vide) ou None. Sur-approxime CommonMark : tout `<` + lettre, `/`, `!`, `?`."""
+    jusqu'a une ligne vide) ou None. Conditions CommonMark (0.29 et 0.31 reunies) : type 6 = balise
+    de bloc connue, type 7 = balise complete seule sur la ligne (sur-approxime : sans la regle
+    « n'interrompt pas un paragraphe »). Une ligne qui commence par une balise en ligne (`<kbd>x`)
+    reste un paragraphe, comme au rendu GitHub."""
     if rest.startswith("<!--"):
         return "-->"
     if rest.startswith("<?"):
@@ -136,7 +152,7 @@ def _html_start(rest: str) -> str | None:
     m = _HTML_RAW_START_RE.match(rest)
     if m:
         return "</" + m.group(0)[1:].lower() + ">"
-    if re.match(r"</?[A-Za-z]", rest):
+    if _HTML_BLOCK6_RE.match(rest) or _INLINE_TAG_RE.fullmatch(rest.rstrip(" \t")):
         return ""
     return None
 
@@ -245,7 +261,8 @@ def _blocks(text: str, trusted) -> list[tuple[str, int, int]]:
 
 def _tag_attrs(text: str, i: int, end: int) -> tuple[int, list[tuple[int, int]]] | None:
     """Balise en `i` lue comme le tokenizer HTML5 : `(fin, attributs a retirer)` ou None si `>`
-    manque avant `end`. Seuls `href` et `src` restent (title, alt, data-*… : invisibles)."""
+    manque avant `end`. Seuls `href` et `src` a valeur d'URL restent (title, alt, data-*… :
+    invisibles)."""
     j = i + 1
     if j < end and text[j] == "/":
         j += 1
@@ -265,6 +282,7 @@ def _tag_attrs(text: str, i: int, end: int) -> tuple[int, list[tuple[int, int]]]
             j += 1
         name = text[a:j].lower()
         k = j
+        value = ""
         while k < end and text[k] in _TAG_WS:
             k += 1
         if k < end and text[k] == "=":
@@ -275,12 +293,14 @@ def _tag_attrs(text: str, i: int, end: int) -> tuple[int, list[tuple[int, int]]]
                 q = text.find(text[k], k + 1, end)
                 if q < 0:
                     return None
-                j = q + 1
+                value, j = text[k + 1:q], q + 1
             else:
+                v = k
                 while k < end and text[k] not in _TAG_WS and text[k] != ">":
                     k += 1
-                j = k
-        if name not in _KEPT_ATTRS:
+                value, j = text[v:k], k
+        # href / src gardes seulement s'ils ressemblent a une URL ou un chemin (sans espace ni texte)
+        if name not in _KEPT_ATTRS or not _URLISH_RE.fullmatch(value):
             ws = a
             while text[ws - 1] in _TAG_WS:
                 ws -= 1
@@ -416,8 +436,34 @@ def _scan_text(text: str, s: int, e: int, spans: list, code: list, trusted) -> N
                 unsure = True
             i += 1
             continue
+        if c == "!" and i + 1 < e and text[i + 1] == "[":
+            close, depth, k = -1, 0, i + 1          # image markdown : le texte alternatif est invisible
+            while k < e:
+                if text[k] == "\\":
+                    k += 2
+                    continue
+                if text[k] == "[":
+                    depth += 1
+                elif text[k] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        close = k
+                        break
+                k += 1
+            if close > i + 2:
+                spans.append((i + 2, close, "image_alt"))
+            if close >= 0:
+                unsure = True
+                i = close
+                continue
         if c == "]" and i + 1 < e and text[i + 1] in "([:":
             unsure = True
+            m = _LINK_TAIL_RE.match(text, i, e) if text[i + 1] == "(" else None
+            if m:
+                if m.group(1):                      # titre de lien en ligne : infobulle invisible
+                    spans.append((m.start(1), m.end(1), "link_title"))
+                i = m.end()
+                continue
         i += 1
 
 
@@ -428,6 +474,9 @@ def _hidden_spans(text: str, prev_code: list | None = None) -> tuple[list, list]
     def trusted(a: int, b: int) -> bool:
         return prev_code is None or any(x <= a and b <= y for x, y in prev_code)
 
+    # CommonMark : `\r` seul est une fin de ligne (comme `\n` et `\r\n`). Remplacement a longueur
+    # constante : les positions restent celles du texte d'origine, ou se font les retraits.
+    text = re.sub(r"\r(?!\n)", "\n", text)
     spans: list = []
     code: list = []
     floor = 0
@@ -953,6 +1002,9 @@ def _self_test() -> int:
         "<div title=\"" + evil + "\">ok</div>": "html_attribute",
         "Texte <img src=\"x\" alt=\"" + evil + "\" width=\"0\">": "html_attribute",
         "Texte <a href=\"#\" title='" + evil + "'>lien</a>": "html_attribute",
+        "Texte <a href=\"javascript:x " + evil + "\">lien</a>": "html_attribute",   # href non URL
+        "Capture ![" + evil + "](x.png) jointe": "image_alt",
+        "Voir [la doc](http://a.invalid \"" + evil + "\") ici": "link_title",
     }
     for raw, kind in cases.items():
         out = sanitize_issue({"body": "Bug réel.\n\n" + raw + "\n\nfin", "author": {"login": "a"}})
@@ -985,6 +1037,11 @@ def _self_test() -> int:
     # doute (lien avant le code) : retrait jusqu'a la fin du paragraphe seulement
     clean, _ = _sanitize("Voir [doc](x) : `<!--` " + secret + "\n\n## Critères\n- [ ] ok\n")
     assert secret not in clean and clean.endswith("\n\n## Critères\n- [ ] ok\n"), repr(clean)
+    # balise en ligne en debut de ligne : paragraphe (pas un bloc HTML), rien ne part au-dela
+    clean, _ = _sanitize("<kbd>Ctrl</kbd> puis `<!--`\n\n## Critères\n- [ ] x\n")
+    assert clean.startswith("<kbd>Ctrl</kbd> puis") and clean.endswith("\n\n## Critères\n- [ ] x\n"), repr(clean)
+    clean, _ = _sanitize("[la doc](https://a.invalid/p?q=1#a) et <a href=\"https://a.invalid/x\">x</a>")
+    assert clean == "[la doc](https://a.invalid/p?q=1#a) et <a href=\"https://a.invalid/x\">x</a>", clean
     new, mode = _splice_cadrage("Motif `<!--` ici\n## Cadrage\nold\n", "## Cadrage\nnew\n")
     assert mode == "replace" and new == "Motif `<!--` ici\n## Cadrage\nnew\n", repr(new)
 
@@ -1005,10 +1062,17 @@ def _self_test() -> int:
         "    <!-- a\n```\n-->\n<!-- " + secret + " -->\n```\n",
         "<div>\n</!" + secret + ">\n</div>\n",                              # commentaire « bogus » HTML5
         "[a]: /u \"t\n<div>\n\"\n```\n<!-- " + secret + " -->\n```\n",      # definition coupee par un bloc HTML
+        "<span>\n```\n<!-- " + secret + " -->\n```\n",                      # vrai type 7 : cloture brute
+        "<div class=x>\n```\n<!-- " + secret + " -->\n",
+        "<b>x</b> y\n<!-- " + secret + " -->\n",
+        "```\nfoo\n```\r<!-- " + secret + " -->\n```\n",                    # `\r` seul = fin de ligne
+        "`a`\r<!-- " + secret + " -->\n",
+        "~~~\r<!-- vu -->\r~~~\r\r<!-- " + secret + " -->\n",               # clôture en `\r` : code puis caché
     )
     for body in adverse:
         clean, found = _sanitize(body)
         assert secret not in clean and found, (body, clean)
+    assert "<!-- vu -->" in _sanitize(adverse[-1])[0], "code clos par `\\r` : garde"
 
     # T17 — octets du source et coherence des docs du plugin (test croise).
     src = Path(__file__).read_text(encoding="utf-8")
