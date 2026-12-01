@@ -1,4 +1,22 @@
-*Shared checks of §E. Read this part together with `E-gates.md`; `A-start.md`, `D-build.md` and `H-address.md` also refer to it.*
+*Shared checks of §E. Read this part together with `E-gates.md`; `A-start.md`, `D-build.md`, `G-deliver.md`, `B-resume.md` and `H-address.md` also refer to it. `deliver` and `resume` read only the « Worktree mode » section below.*
+
+### Worktree mode — working from the main checkout
+
+Applies to §B (resume), §D, §E, §G and §H whenever
+`battle.json` has a `worktree` block (`worktree.path`, `<wt>` below):
+- Write and Edit target **absolute** paths under `<wt>` (`<wt>/src/x`), never the main
+  checkout's copy of the file. `guard.py` resolves the battle that owns a path under
+  `<main>/.claude/worktrees/<id>/` from the path itself, whichever battle is active.
+- Run every tool with its own directory option, with plain paths: `git -C "<wt>"`,
+  `artifact_check.py … --root "<wt>"`, `base_freshness.py --repo "<wt>"`, `pytest <wt>/…`,
+  `dotnet build "<wt>/…"`, `npm --prefix "<wt>"`. A subshell `( cd "<wt>" && … )` is
+  tolerated **only** for a tool with no directory option, and the report says so.
+- Never a bare `cd`: the working directory of the session never moves.
+- Paths in the clear, never a shell variable such as `$WT`. `<plugin-root>` is not one: Claude Code
+  replaces it with the plugin's real path when this file is loaded.
+- Every agent receives an optional **Code root** (« Racine du code ») input = `<wt>` and must run its commands from it,
+  never from the cwd (except a builder isolated in its own worktree, which gets none: see `D-build.md`). Gates still write their artifact under `<state>/.legion/`.
+
 
 ### Tree integrity check (shared — every gate and every builder)
 
@@ -42,10 +60,10 @@ fault. `<id>` is the validated battle id, never `$ARGUMENTS`.
    that point at it; the `.legion/active-battle` pointer is not hashed, and the worktrees,
    branches and `branch.<b>.*` config keys of the **other** battles are excluded, as is
    `refs/remotes/**`. So any `battle_state.py` call on this battle in that window
-   (`transition`, `slice`, `verdict`…) raises a false fault, while another session's
+   (`transition`, `slice`…) raises a false fault, while another session's
    `activate` or commits do not. For a batch of gates run in parallel, take the snapshot **after** the
    `in_progress` calls, run the `tree-verify` for the batch, and record **all** the
-   verdicts (`verdict …` / `transition …`) only **after** it. The same order holds for
+   verdicts (`transition … --verdict …`) only **after** it. The same order holds for
    builders: `tree-verify` first, then `slice <id> done|blocked`.
 
 ### Gate artifact delivery check (shared — every gate, incl. `architect` and `pr-triage`)

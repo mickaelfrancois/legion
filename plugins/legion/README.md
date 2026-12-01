@@ -14,7 +14,7 @@ discipliné, sur tes **projets .NET perso hébergés sur GitHub**. Inspirée de
 | Composant | Rôle | Requis ? |
 |---|---|---|
 | **Claude Code** | héberge le plugin | ✅ obligatoire |
-| **Python 3** (`python`) | exécute les 4 hooks (`guard`, `careful`, `fleet_sync`, `usage_track`) | ✅ obligatoire |
+| **Python 3** (`python`) | exécute les 5 hooks (`guard`, `careful`, `fleet_sync`, `session_bind`, `usage_track`) | ✅ obligatoire |
 | **.NET SDK** | `dotnet build` / `dotnet test` / `dotnet format` lancés par le builder et les gates test / lint | ✅ obligatoire |
 | **`gh` (GitHub CLI)** | `/battle start <n>` (lecture d'issue) **et** `/battle deliver` (création de PR) | ⚙️ recommandé |
 | **Serveur LSP C#** (ex. `dotnet/skills`) | enrichit la gate `reviewer` via l'outil `LSP` natif ; prérequis SDK .NET 10, NuGet au premier lancement, serveur en préversion | ⚙️ optionnel |
@@ -25,9 +25,11 @@ discipliné, sur tes **projets .NET perso hébergés sur GitHub**. Inspirée de
 > [note de migration](../../README.md#note-de-migration).
 
 > ⚠️ **Le `python` doit être trouvable.** Les hooks sont lancés par Claude Code via
-> `python "…"` et **échouent en silence** s'il est absent — la battle tourne alors
-> sans garde-fous, sans index *fleet*, sans suivi. Vérifie : `python --version`.
-> (Si tu préfères le launcher `py`, remplace `python` par `py` dans `hooks/hooks.json`.)
+> `$(command -v python || command -v python3) "…"` (`python`, sinon `python3`) et
+> **échouent en silence** si aucun n'est trouvable — la battle tourne alors
+> sans garde-fous, sans index *fleet*, sans suivi. Vérifie : `python --version`
+> (ou `python3 --version`). Sous Windows, si seul le launcher `py` existe, remplace la
+> substitution `$(command -v python || command -v python3)` par `py` dans `hooks/hooks.json`.
 
 ## Installation
 
@@ -67,7 +69,7 @@ bloquants** : juste loggés dans `build-report.md` et relayés). Un `revise` ouv
 **boucle d'auto-correction bornée** (2 essais par gate, 6 au global). L'orchestrateur
 ne rend la main que sur **escalade** : `reject`, boucle non convergente, correction
 hors périmètre du plan, filet de livraison (base en retard sur `origin`, remote vide…),
-ou préflight défaillant (`python`/`gh` absent).
+ou préflight défaillant (`python` absent, stack ambiguë ; `gh` absent = simple avertissement).
 
 **Pas-à-pas (`--step`).** `/legion:battle start <issue> --step` fait rendre la main à
 chaque transition de phase ; en `--step`, `deliver` attend une **confirmation explicite**

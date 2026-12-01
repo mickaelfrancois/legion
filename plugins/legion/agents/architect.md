@@ -38,6 +38,7 @@ L'orchestrateur fournit dans le prompt :
 1. **Chemin de `spec.md`** (intent, in/out-scope, hypothèses, critères d'accept.)
 2. **Dossier de la battle** `.legion/battles/<id>/`
 3. **Racine du repo** (pour explorer l'archi existante)
+   **Racine du code** (optionnel) : racine sous laquelle tu explores le code existant. Mode worktree : `battle.json.worktree.path`, la session restant dans le dépôt principal (le principal ne porte pas le code de la battle). Absente ⇒ le répertoire courant. Quand elle est fournie, tu lis sous elle par chemin absolu, jamais sous le cwd.
 4. **(revise uniquement) Contexte de reprise** : le prompt signale explicitement un
    **re-passage sur `revise`** et fournit (a) le fait que `plan.md` existe déjà dans le
    dossier de la battle, (b) les **FAILs à résoudre** (verbatim, ciblés `fichier:ligne`

@@ -98,7 +98,7 @@ L'orchestrateur rend la main à l'humain **uniquement** dans les cas suivants :
 | **2. Boucle non convergente** | Aucun FAIL ciblé résolu d'une tentative à l'autre (progrès = identité des FAIL, pas le compte brut), ou plafond atteint (2 tentatives/gate, 6 tentatives au global). | Escalade avec le détail du blocage. |
 | **3. Déviation du plan** | La correction sort du périmètre de `plan.md` ou `guard.allow`. | Escalade : re-planification nécessaire. |
 | **4. Filets DELIVER** | Base en retard sur `origin`, remote vide, fichier hors whitelist, `.gitignore` auto-induit. | Escalade : résoudre le filet d'abord. |
-| **5. Préflight défaillant** | `python` absent, `gh` absent/non authentifié, stack ambiguë. | Escalade : résoudre l'environnement. |
+| **5. Préflight défaillant** | `python` absent ou stack ambiguë (bloquants) ; `gh` absent/non authentifié = avertissement (intake inline, slug sans `gh`), bloquant seulement si un besoin réel de `gh` subsiste (ex. `deliver` sans PR manuelle possible). | Escalade : résoudre l'environnement. |
 | **6. Faute d'écriture d'une gate** | `tree-verify` détecte une écriture d'une gate dans l'arbre (contrôle d'intégrité, `battle.md` §E). Le verdict ne compte pas. | Escalade : phase `blocked` sans verdict, ni nouvelle tentative ni restauration. |
 | **7. Fusion du lot parallèle** | Le fan-in d'un lot `--auto` échoue : conflit (`overlap`, `dirty`, `apply`) ou vérification du projet rouge après la fusion (`battle.md` §D). Un refus hors périmètre reste en cas 3. | Escalade : slices du lot `blocked`, worktrees conservés ; relayer la slice, le type de conflit et les fichiers. |
 | **8. Contexte saturé (proposition de reset)** | À un point de reset (T1, T2 ou T3, section « Reset de contexte »), `context_check.py measure` rend `propose: true` (contexte > 400k, aucune phase ni slice en cours) et l'humain n'a pas déjà refusé dans la session. | Écrire `resume-notes.md`, rendre la main avec la proposition `/clear` puis `/legion:battle resume <id>` ; sur « continuer », reprendre sans nouvelle proposition. Mesure impossible : aucune proposition, aucune erreur. |
@@ -367,10 +367,10 @@ projects `tokens_total` + `skills` into the shard for the UI (plus `slices_done`
 `slices_total` when the battle declares slices).
 
 > A skill is recorded **only when invoked via the `Skill` tool**. The gates and
-> the builder therefore carry `Skill` in their tool whitelist so "load a skill
-> (e.g. `legion:battle-workflow`)" actually loads the skill (real instructions) **and**
-> shows up in the subagent's `skills`. A gate that only applied a skill's method
-> from memory would leave `skills` empty.
+> the builder keep `Skill` in their tool whitelist so that a skill can be loaded when a
+> prompt asks for it, but the review, security, architecture and test rules are now
+> **internal to the agents** (no third-party kit): in practice they load no skill, and an
+> empty `skills` in `usage.jsonl` is normal (`lint` explicitly loads none).
 
 A new session **resumes** a battle by reading `battle.json` — no conversational
 context required. A battle is resolved **by target** first (a path under `.claude/worktrees/<id>/`), then **by session** (`.legion/sessions/<key>.json`, written by the `session_bind.py` hook), then by the `.legion/active-battle` pointer, which is only a fallback (a session with no binding, an old harness). Several battles can therefore run in parallel, each in its own worktree. Doctrine always passes `--battle <id>` to `battle_state.py`; `session-status --battle <id>` tells whether the session is bound.
@@ -472,8 +472,15 @@ differs from the tree (fault `[main-tree]`) and reads the protected state at the
 - **Commit subjects and PR titles follow Conventional Commits** — English,
   `type(scope): subject` (imperative, no trailing period); `type` ∈
   `feat|fix|refactor|perf|docs|test|build|ci|chore`.
-- No `Set-Location`/`cd`, no `&&`/`;`/`|` chaining, no shell redirection; run
-  `dotnet` from the current directory.
+- No `Set-Location`/`cd`, no `&&`/`;`/`|` chaining, no shell redirection **by default**;
+  run `dotnet` from the current directory. Exceptions: only the forms the doctrine
+  prescribes explicitly: the pipe `gh issue view … | python "<plugin-root>/scripts/untrusted.py" issue`
+  (and the `gh api graphql … | untrusted.py threads --out …` of ADDRESS: mandatory for
+  security, third-party content is cleaned before it is read), the redirections
+  `gh pr view … > "<state>/.legion/battles/<id>/pr-status.json"` and
+  `gh run view … --log-failed > "<state>/.legion/battles/<id>/ci-failed-<run-id>.log"`,
+  and the subshell `( cd "<wt>" && … )` tolerated for a tool with no directory option
+  (the report says so). Any other chaining stays forbidden.
 - Hooks are launched via `python "${CLAUDE_PLUGIN_ROOT}/hooks/<x>.py"`, falling back
   to `python3` when `python` is absent (Linux/macOS). If neither exists the hooks
   fail silently — the `/battle start` preflight checks it.
