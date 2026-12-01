@@ -1746,6 +1746,9 @@ def _pick_state_root(cwd: Path, git_dir: str, common_dir: str, main_has_battle: 
     principal porte une battle active (`main_has_battle`) : alors `common_dir.parent`.
     `git_dir == common_dir` (dépôt principal, sous-dossier, sous-module) et un `common_dir` qui
     n'est pas nommé `.git` (worktree d'un dépôt bare) donnent `cwd`.
+    Conséquence (S4) : un cwd dans un sous-module ou un `git init` imbriqué a sa propre racine
+    d'état et ne voit pas la battle du dépôt parent ; `guard.py` compense en rejouant sa décision
+    avec `resolve_target_roots` (racines dérivées du chemin cible).
     """
     def _abs(raw: str) -> Path:
         p = Path(raw)
@@ -1829,6 +1832,47 @@ def resolve_state_root(cwd: Path) -> Path:
         return base
     except Exception:  # noqa: BLE001 - contrat : jamais d'exception
         return Path(cwd) if isinstance(cwd, (str, os.PathLike)) else cwd
+
+
+_TARGET_WALK_MAX = 64
+
+
+def resolve_target_roots(path) -> tuple[Path, Path] | None:
+    """`(racine d'édition, racine d'état)` dérivées du **chemin cible** d'une écriture, ou `None`.
+
+    S4 (audit 2026-12-01) : depuis un cwd sans battle (dépôt imbriqué `git init`, sous-module, hors
+    dépôt), les racines dérivées du seul cwd ne voient pas la battle qui couvre la cible. On remonte
+    donc depuis le dossier parent de `realpath(path)` (qui peut ne pas exister) jusqu'à la racine
+    du système de fichiers (au plus `_TARGET_WALK_MAX` niveaux). À chaque dossier `a` qui porte un
+    `.git` (dossier ou fichier) ou un dossier `.legion/` : édition = `_repo_toplevel(a) or a`,
+    état = `resolve_state_root(édition)` — la même dérivation que le hook depuis son cwd (worktree
+    lié -> dépôt principal). La première racine d'état qui **porte une battle** (pointeur valide ou
+    liaison de session vivante) gagne ; un dépôt imbriqué sans battle n'arrête pas la remontée.
+    `path` doit être absolu (le cwd n'est jamais lu). Lecture seule, ne lève jamais : chemin
+    invalide (type, vide, relatif, octet nul), aucune battle trouvée ou erreur -> `None`.
+    """
+    try:
+        if not isinstance(path, (str, os.PathLike)):
+            return None
+        raw = os.fspath(path)
+        if not isinstance(raw, str) or not raw or "\x00" in raw or not os.path.isabs(raw):
+            return None
+        cur = Path(os.path.realpath(raw)).parent
+        seen: set[Path] = set()
+        for _ in range(_TARGET_WALK_MAX):
+            if (cur / ".git").exists() or (cur / ".legion").is_dir():
+                edit = _repo_toplevel(cur) or cur
+                if edit not in seen:
+                    seen.add(edit)
+                    state = resolve_state_root(edit)
+                    if active_battle_id(state) is not None or _has_live_binding(state):
+                        return edit, state
+            if cur.parent == cur:
+                return None
+            cur = cur.parent
+        return None
+    except Exception:  # noqa: BLE001 - contrat : jamais d'exception
+        return None
 
 
 def main_repo_root(cwd: Path) -> Path:
@@ -5911,11 +5955,56 @@ _SESSION_TESTS = (
 )
 
 
+def _t_resolve_target_roots() -> None:            # S4 : racines depuis la cible
+    def body(main, wt, wt_out):
+        env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def git(*args):
+            subprocess.run(["git", "-c", "init.defaultBranch=main", *args], env=env, check=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        main, wt, wt_out = _rp(main), _rp(wt), _rp(wt_out)
+        nested, sm = main / "vendor" / "sub", main / "vendor" / "sm"
+        nested.mkdir(parents=True)
+        git("init", str(nested))                                             # git init imbriqué
+        (main / ".git" / "modules").mkdir()
+        git("init", "--separate-git-dir", str(main / ".git" / "modules" / "sm"), str(sm))
+        assert (sm / ".git").is_file()                                       # sous-module simulé
+        # cible du dépôt principal (même inexistante) : racines du principal
+        assert resolve_target_roots(main / "docs" / "x.md") == (main, main)
+        assert resolve_target_roots(str(main / "a" / "b" / "c.md")) == (main, main)
+        # cible DANS un dépôt imbriqué / sous-module sans battle : la remontée continue
+        assert resolve_target_roots(nested / "x") == (main, main)
+        assert resolve_target_roots(sm / "deep" / "x") == (main, main)
+        # cible dans un worktree lié : édition = worktree, état = principal
+        assert resolve_target_roots(wt / "src" / "x") == (wt, main)
+        assert resolve_target_roots(wt_out / "docs" / "x") == (wt_out, main)
+        # dépôt imbriqué qui porte SA battle : la plus proche gagne
+        _write_pointer(nested, "N")
+        assert resolve_target_roots(nested / "x") == (nested, nested)
+        # liaison de session vivante sans pointeur : porte une battle
+        (main / ".legion" / "active-battle").write_text("", encoding="utf-8")
+        assert resolve_target_roots(main / "docs" / "x") is None
+        (main / ".legion" / "battles" / "S").mkdir(parents=True)
+        (main / ".legion" / "battles" / "S" / "battle.json").write_text("{}", encoding="utf-8")
+        bind_session(main, "sidS", "S")
+        assert resolve_target_roots(main / "docs" / "x") == (main, main)
+    _with_fixture("_t_resolve_target_roots", body)
+    with tempfile.TemporaryDirectory() as tmp:                               # hors dépôt, sans battle
+        d = _rp(tmp)
+        assert resolve_target_roots(d / "x") is None
+        (d / "plain" / ".legion").mkdir(parents=True)                         # `.legion/` hors git
+        _write_pointer(d / "plain", "P")
+        assert resolve_target_roots(d / "plain" / "z" / "x") == (d / "plain", d / "plain")
+    for bad in (None, 3, "", "rel/x", "/a\x00b", b"/x", Path("rel")):         # jamais d'exception
+        assert resolve_target_roots(bad) is None, bad
+
+
 _RESOLVE_ROOT_TESTS = (
     _t_worktree_battle_of, _t_resolve_root_fast_path, _t_resolve_root_subdir, _t_resolve_root_subdir_worktree,
     _t_resolve_root_worktree,
     _t_resolve_root_no_main_battle, _t_resolve_root_not_git, _t_resolve_root_git_failures,
-    _t_pick_state_root_pure, _t_resolve_root_ignores_git_dir_env,
+    _t_pick_state_root_pure, _t_resolve_root_ignores_git_dir_env, _t_resolve_target_roots,
 )
 
 

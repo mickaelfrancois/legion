@@ -240,7 +240,7 @@ sans PowerShell) :
 
 ### 4.6 Deux couches : empreinte de l'arbre et filtre Bash (#66)
 
-Le hook `PreToolUse(Edit|Write|MultiEdit)` ne voit pas l'outil `Bash`. Une gate (ou un
+Le hook `PreToolUse(Edit|Write|MultiEdit|NotebookEdit)` ne voit pas l'outil `Bash`. Une gate (ou un
 builder) pouvait donc écrire par `echo > f`, `sed -i` ou `git checkout`. Deux couches
 comblent ce trou.
 
@@ -307,19 +307,71 @@ retient l'empreinte de `tree-snapshot` et la passe à `tree-verify --fingerprint
 snapshot réécrit est refusé. Une faute de gate rend le verdict caduc (escalade cas 6).
 
 **Couche 2 — filtre Bash (premier filtre).** `guard.py` est lancé sur `Bash|PowerShell` et
-bloque, pour les gates seulement, les écritures évidentes en tête de commande (voir
-`ARCHITECTURE.md` § 6.1), dont `git config` en écriture (les formes `--get*`, `--list`, une
-seule clé passent ; `--show-origin`/`--show-scope` ne sont que des modificateurs : `git config
---show-scope <clé> <valeur>` écrit) et les briques d'écriture d'état `git commit-tree`, `mktree`,
-`hash-object -w`, `notes`, `maintenance`. Le nom de commande est le basename (`/usr/bin/env rm x` est vu). Le corps
-d'un heredoc à délimiteur non quoté est analysé pour ses `$(…)` et backticks ; un `<<` dans
-`$((…))` n'est pas un heredoc. Les redirections vers `/dev/null`, vers un `*.log` de la battle
-ou vers le dossier temporaire restent permises. Le filtre est best-effort et fail-closed
-sur une commande non analysable.
+bloque, pour les gates seulement (session principale et builder ne sont pas filtrés ici), les
+écritures en tête de commande (voir `ARCHITECTURE.md` § 6.1). La commande est découpée en
+commandes simples en respectant les quotes ; les préfixes (`sudo`, `env`, `nice`, `timeout`,
+`xargs`, `nohup`, `noglob`, `setsid`, `flock`, `ionice`, `busybox`, `exec -a`…) sont sautés avec
+leurs options, et le nom de commande est le basename (`/usr/bin/env rm x` est vu). Le filtre est
+**fail-closed** : tout ce qu'il ne sait pas lire est bloqué (exit 2). En détail :
+
+- **`git` en liste blanche.** Seules passent les sous-commandes de pure lecture (`log`, `diff`,
+  `show`, `status`, `blame`, `grep`, `rev-parse`, `ls-files`, `ls-tree`, `cat-file`,
+  `merge-base`, `describe`, `for-each-ref`, `show-ref`, `diff-tree`…) et les formes de lecture des
+  sous-commandes conditionnelles : `config` (`--get*`, `--list`, une seule clé ;
+  `--show-origin`/`--show-scope` ne sont que des modificateurs : `git config --show-scope <clé>
+  <valeur>` écrit), `branch`/`tag` en listage, `stash list|show`, `worktree list`, `apply
+  --check|--stat|--numstat|--summary` sans `--apply`, `remote show|get-url`, `reflog` hors
+  `expire|delete|drop|write`, `symbolic-ref` en lecture, `notes list|show`, `hash-object` sans
+  `-w`. Toute autre sous-commande (`add`, `commit`, `checkout`, `push`, `fetch`, `read-tree`,
+  `commit-tree`, `mktree`, `maintenance`, un alias…) est bloquée. Sont bloqués aussi : `git -c`
+  hors clés d'affichage (`color.*`, `core.quotepath`, `core.abbrev`…), `--config-env`,
+  `--exec-path=`, `--output` (toute sous-commande), `git grep -O`, et une variable qui fait
+  exécuter une commande à git, posée en préfixe ou par `export` (`GIT_*`, `PAGER`, `EDITOR`,
+  `VISUAL`… ; permis : `GIT_TERMINAL_PROMPT`, `GIT_OPTIONAL_LOCKS`, `PAGER`/`GIT_PAGER` vides ou
+  `cat`).
+- **Nom de commande non littéral refusé.** En Bash, un nom de commande (ou de préfixe) qui
+  contient une expansion (`$x`, `${…}`, `$'rm'`), un backtick, un glob (`r?`, `[…]`) ou des
+  accolades (`{rm,-rf,x}`) donne un nom réel inconnu : bloqué. `env -S '…'` et `flock … -c '…'`
+  exécutent une chaîne : non analysables, bloqués.
+- **Écriture relative refusée après `cd`/`pushd`.** Après `cd`, `pushd`, `popd`, `chdir` (en
+  PowerShell : `Set-Location`, `sl`, `Push-Location`, `Pop-Location`…), le cwd du shell est
+  inconnu pour le reste de la séquence : toute cible d'écriture **relative** est refusée, même un
+  `.legion/battles/<id>/x.log` ; une cible absolue reste jugée normalement.
+- **Heredocs.** Délimiteurs acceptés : `'MOT'`, `"MOT"` (sans `\`, `$` ni backtick), `\MOT` et un
+  mot nu (`[A-Za-z0-9_.+-]+`). Un délimiteur **composite** (`E"O"F`, `'E'OF`), **dynamique**
+  (`$x`) ou vide, un heredoc non terminé, un `<<` dans `${…}` ou `[…]`, ou un heredoc ouvert dans
+  une substitution fermée avant la fin de sa ligne rendent la commande non analysable : bloquée
+  (un délimiteur mal lu ferait passer la suite de la commande pour le corps). Le corps d'un
+  heredoc à délimiteur non quoté est analysé pour ses `$(…)` et backticks ; un `<<` dans
+  `$((…))` ou `((…))` est un décalage arithmétique, pas un heredoc.
+- **Options.** Les options en blocs courts et les abréviations GNU sont lues (`cp -t`, `sed
+  --in-pl`, `tar --extrac`, `curl -o/-O/-D/-c/-K`, `wget -O/-o/-e`, `sed -e '…w f'`).
+
+Cibles d'écriture permises : `/dev/null` (et `/dev/stdout`, `/dev/stderr`, `/dev/fd/1|2`,
+`/dev/tty` ; `$null` en PowerShell), un `*.log` directement dans `.legion/battles/<id>/` de la
+battle de la session (hors `ci-failed-*`), un chemin absolu sous le dossier temporaire du
+système hors du dépôt. Une cible non résolue (`$`, backtick, glob, `~`) est refusée. Une commande
+non analysable (quote non fermée, cas ci-dessus) ou un payload sans `command` est bloqué.
+
+**Racines du guard d'écriture (S4, audit 2026-12-01).** Pour `Edit|Write|MultiEdit|NotebookEdit`,
+la décision est prise deux fois si besoin : avec les racines dérivées du cwd du hook
+(`_repo_toplevel` puis `battle_state.resolve_state_root`), puis avec celles dérivées du **chemin
+cible** (`battle_state.resolve_target_roots` : remontée depuis le dossier de la cible jusqu'au
+premier dossier `.git` ou `.legion/` dont la racine d'état porte une battle, pointeur valide ou
+liaison de session vivante ; un dépôt imbriqué ou un sous-module sans battle n'arrête pas la
+remontée ; un worktree lié donne la paire worktree / dépôt principal). Si les deux paires
+diffèrent, **le blocage l'emporte**. Sans cela, un cwd dans un dépôt imbriqué (`git init` dans un
+sous-dossier, sous-module) ou hors dépôt rendait le `/freeze` du dépôt parent inactif. La
+propriété de session est conservée : une session `foreign` n'a aucune battle dans le dépôt de la
+cible et n'est pas bloquée par la battle d'une autre session. Le filtre Bash, lui, reste dérivé
+du seul cwd.
 
 **Limites assumées.**
 - Le filtre ne voit ni `python -c "open(...).write"`, ni `bash -c`, ni `eval`. La couche 1
   les détecte après coup (état du dossier git, index et config comprises).
+- Le filtre Bash dérive ses racines du seul cwd : une gate lancée depuis un cwd sans battle
+  (dépôt imbriqué, hors dépôt) n'a pas de battle, donc aucun `*.log` de battle permis ; le reste
+  est inchangé (toute cible hors `/dev/null` et du dossier temporaire reste refusée).
 - Limites de l'état git : `objects/` n'est pas empreinté (`objects/info/alternates` inclus).
   Cas connu : une gate peut écrire, sous le sha du futur blob d'un fichier de la slice, un objet
   libre au contenu différent ; le `git add` suivant ne le réécrit pas et le commit local porte ce
