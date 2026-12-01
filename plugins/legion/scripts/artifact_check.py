@@ -1137,6 +1137,18 @@ def tree_verify(before_path: str | None, fingerprint: str | None, base: str | No
             "out_of_scope": oos[:_MAX_LIST], "reason": reason}
 
 
+def _emit(res: dict) -> None:
+    """JSON de `tree-*` sur stdout. Un nom de fichier non UTF-8 arrive en surrogates
+    (`os.fsdecode`) que l'encodage UTF-8 de stdout refuse : repli `ensure_ascii` (échappements
+    JSON ASCII, relus à l'identique par `json.loads`) plutôt qu'une trace sans JSON (B18)."""
+    text = json.dumps(res, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(res, ensure_ascii=True)
+    print(text)
+
+
 def _tree_main(sub: str, rest: list[str]) -> int:
     val_opts = {"--out", "--root", "--before", "--fingerprint", "--base", "--battle"}
     opts: dict[str, str] = {}
@@ -1175,7 +1187,7 @@ def _tree_main(sub: str, rest: list[str]) -> int:
                     or set(opts) - {"--out", "--root", "--battle"}:
                 return _usage("tree-snapshot --out <fichier> [--root <dir>] [--battle <id>]")
             res = tree_snapshot(opts["--out"], opts.get("--root"), opts.get("--battle"))
-            print(json.dumps(res, ensure_ascii=False))
+            _emit(res)
             return 0
         if guard and allow is not None:
             return _usage("--guard et --allow sont exclusifs")
@@ -1198,9 +1210,9 @@ def _tree_main(sub: str, rest: list[str]) -> int:
                "changed": [], "out_of_scope": [], "reason": f"Refus : {exc}"}
         if sub == "tree-snapshot":
             res = {"ok": False, "refused": True, "reason": f"Refus : {exc}"}
-        print(json.dumps(res, ensure_ascii=False))
+        _emit(res)
         return 2
-    print(json.dumps(res, ensure_ascii=False))
+    _emit(res)
     return 0 if res["ok"] else 2
 
 
@@ -2443,6 +2455,22 @@ def _t_tree_batch_battle() -> None:
         assert rc == 2 and out["refused"] is True, out
 
 
+def _t_tree_non_utf8_name() -> None:
+    """B18 : un nom non UTF-8 (surrogates après `os.fsdecode`) ne fait plus planter la sortie JSON :
+    snapshot puis verify rendent un JSON relisible, la faute sort en `fault:true`, exit 2."""
+    with _TreeRepo() as r:
+        try:
+            _write(os.path.join(os.fsencode(r.root), b"src", b"old" + bytes([0xE9]) + b".txt"), b"o\n")
+        except OSError:
+            return                                   # système de fichiers qui refuse ces noms
+        r.snapshot()                                 # nom non UTF-8 déjà présent au snapshot
+        assert r.verify()[0] == 0
+        _write(os.path.join(os.fsencode(r.root), b"src", b"caf" + bytes([0xE9]) + b".txt"), b"x\n")
+        rc, out = r.verify("--allow", "docs/**")
+        name = "src/caf" + os.fsdecode(bytes([0xE9])) + ".txt"
+        assert rc == 2 and out.get("fault") is True and name in out["changed"], (rc, out)
+        assert name in out["out_of_scope"], out
+
 _TREE_TESTS = (
     _t_tree_git_state, _t_tree_refs_and_worktrees,
     _t_tree_git_config_and_hooks, _t_tree_forced_git_options, _t_tree_empty_commit_and_ignores,
@@ -2452,7 +2480,7 @@ _TREE_TESTS = (
     _t_tree_special_files, _t_tree_worktrees, _t_tree_base_ancestry, _t_tree_guard_from_worktree, _t_tree_guard_from_subdir, _t_tree_conflict_merge_baseline,
     _t_tree_worktree_battle, _t_tree_wt_from_main, _t_tree_battle_pure, _t_tree_battle,
     _t_tree_batch_battle,
-    _t_tree_stdout_bounded, _t_tree_nested_repo, _t_is_legion_case,
+    _t_tree_stdout_bounded, _t_tree_nested_repo, _t_is_legion_case, _t_tree_non_utf8_name,
 )
 
 _TESTS = (_t_absent, _t_empty, _t_not_canonical, _t_relative_equals_absolute,

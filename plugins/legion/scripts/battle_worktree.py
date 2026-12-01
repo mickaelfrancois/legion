@@ -20,7 +20,9 @@ active) :
   principal, sans worktree : on ne mélange pas les modes), `invalid`. Les battles en worktree
   parallèles sont permises ; le résultat porte `concurrent: [ids]` (autres battles avec worktree
   actif) et `warnings` (vide pour l'instant). Idempotent : worktree déjà conforme (bon chemin, bonne
-  branche, `HEAD` == base) -> `created:false` (avant le contrôle `in_place_live`).
+  branche, `HEAD` == base) -> `created:false` (avant le contrôle `in_place_live`) ; le rejeu retente
+  les copies manquantes. Une copie impossible (fichier illisible…) est une entrée `skipped`
+  (`copie impossible (<erreur>)`), jamais un échec de `create`.
 - `start-check --battle <id> [--in-place]` : contrôle de cohabitation, **avant `init`**, lecture
   seule (n'écrit rien, aucun git mutateur ; la battle `<id>` n'a pas besoin d'exister). Sans
   `--in-place` (mode worktree) : refus `in_place_live` si une autre battle vit en place. Avec
@@ -32,9 +34,12 @@ active) :
   dans le principal : `inside`, `cwd_toplevel` et `current_branch` sont informatifs). `reason` :
   `missing`, `wrong_branch` ou `null` si `ok`. Toujours vrai en mode `in_place` ou `none`.
   Lecture seule.
-- `close-check --battle <id>` : contrôles `pr_merged`, `contained`, `worktree_clean`, `not_inside`.
-  `contained` : la branche locale est ancêtre de `origin/<default>`, **ou** la PR est mergée et
-  `delivery.head_oid` == tip local (merge squash / rebase). Lecture seule.
+- `close-check --battle <id>` : contrôles `pr_merged`, `contained`, `worktree_head_reachable`,
+  `worktree_clean`, `not_inside`. `contained` : la branche locale est ancêtre de `origin/<default>`,
+  **ou** la PR est mergée et `delivery.head_oid` == tip local (merge squash / rebase).
+  `worktree_head_reachable` (tous modes, worktree présent) : le HEAD du worktree est contenu dans le
+  tip de la branche, ou dans une ref qui survit au close (un HEAD détaché porteur de commits serait
+  perdu). Lecture seule.
 - `close --battle <id>` : exige `phases.reflect` `done`, rejoue `close-check`, puis `git worktree
   remove` (sans `--force`), `git branch -D` (après la preuve `contained`), `git worktree prune`,
   puis `git merge --ff-only origin/<default>` dans le principal seulement s'il est sur `<default>`
@@ -297,11 +302,22 @@ def _copy_local(main: str, wt: str) -> tuple[list[str], list[dict]]:
         if os.path.lexists(dst):
             skipped.append({"path": rel, "why": "existe déjà"})
             continue
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if not _is_under(os.path.dirname(dst), wt):
-            skipped.append({"path": rel, "why": "hors du worktree"})
+        # B16 : un échec de copie (fichier illisible, disque plein…) après `worktree add` devient une
+        # entrée `skipped`, jamais une trace ; une copie partielle est retirée pour que le rejeu la retente.
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if not _is_under(os.path.dirname(dst), wt):
+                skipped.append({"path": rel, "why": "hors du worktree"})
+                continue
+            shutil.copy2(src, dst)
+        except OSError as exc:
+            if os.path.lexists(dst) and not os.path.islink(dst):
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+            skipped.append({"path": rel, "why": f"copie impossible ({type(exc).__name__})"})
             continue
-        shutil.copy2(src, dst)
         copied.append(rel)
     return copied, skipped
 
@@ -331,8 +347,11 @@ def _create(cwd: str, battle_id: str) -> dict:
         base = base if isinstance(base, str) and _SHA_RE.fullmatch(base) else head
         wt_head = _run(path, "rev-parse", "-q", "--verify", "HEAD^{commit}")[1].strip()
         if reg[_real(path)] == branch and wt_head == base:
+            # B16 : le rejeu retente les copies manquantes (jamais d'écrasement) et rapporte de
+            # nouveau un échec, au lieu de le masquer derrière `skipped: []`.
+            copied, skipped = _copy_local(main, path)
             return {"ok": True, "path": path, "branch": branch, "base": base, "created": False,
-                    "copied": [], "skipped": []}
+                    "copied": copied, "skipped": [s for s in skipped if s["why"] != "existe déjà"]}
         raise _Refusal("path_exists", f"{path} existe déjà et ne correspond pas (branche/base)")
     concurrent, live = _others(main, battle_id)
     warnings: list[str] = []
@@ -504,10 +523,12 @@ def _close_check(cwd: str, battle_id: str) -> tuple[dict, dict]:
     if wt:
         path = _real(wt["path"])
         if os.path.isdir(path) and path in _registered(main):
+            checks.append(_head_check(main, path, branch, tip))
             modified, untracked = _status(path)
             clean = not modified and not untracked
             detail = "propre" if clean else f"{len(modified)} modifié(s), {len(untracked)} non suivi(s)"
         else:
+            checks.append({"name": "worktree_head_reachable", "ok": True, "detail": "worktree absent"})
             clean, detail = True, "worktree absent"
         checks.append({"name": "worktree_clean", "ok": clean, "detail": detail})
         inside = _is_under(cwd, path)
@@ -517,6 +538,28 @@ def _close_check(cwd: str, battle_id: str) -> tuple[dict, dict]:
            "modified": modified[:_MAX_LIST], "untracked": untracked[:_MAX_LIST]}
     return res, {"main": main, "battle": battle, "tip": tip, "branch": branch, "wt": wt,
                  "default": default, "aborted": aborted_mode}
+
+
+def _head_check(main: str, path: str, branch: str, tip: str | None) -> dict:
+    """B13 : le HEAD du worktree doit rester atteignable après `close`, quel que soit le mode (battle
+    livrée ou abandonnée) et sans dépendre de la branche extraite : HEAD contenu dans le tip de
+    `branch` (dont la perte est couverte par `contained` / `unpushed`), ou dans une ref qui survit
+    au close (toute ref sauf `refs/heads/<branch>`). Sinon un HEAD détaché porteur de commits
+    serait supprimé avec le worktree."""
+    rc, out, _ = _run(path, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+    head = out.strip()
+    if rc != 0 or not _SHA_RE.fullmatch(head):
+        return {"name": "worktree_head_reachable", "ok": False, "detail": "HEAD du worktree illisible"}
+    if tip is not None and (head == tip or _run(main, "merge-base", "--is-ancestor", head, tip)[0] == 0):
+        return {"name": "worktree_head_reachable", "ok": True, "detail": f"HEAD contenu dans {branch}"}
+    rc, out, _ = _run(main, "for-each-ref", "--contains", head, "--format=%(refname)")
+    refs = [ln for ln in out.splitlines() if ln and ln != f"refs/heads/{branch}"] if rc == 0 else []
+    if refs:
+        return {"name": "worktree_head_reachable", "ok": True, "detail": f"HEAD contenu dans {refs[0]}"}
+    return {"name": "worktree_head_reachable", "ok": False,
+            "detail": f"HEAD du worktree ({head[:12]}) porte des commits qu'aucune ref survivant au close "
+                      f"ne contient (HEAD détaché ?) : créer une branche dessus ou le ramener sur {branch} "
+                      "avant close"}
 
 
 def _remote_containing(main: str, oid: str) -> list[str]:
@@ -581,6 +624,9 @@ def _close(cwd: str, battle_id: str) -> dict:
     if wt:
         path = _real(wt["path"])
         if os.path.isdir(path) and path in _registered(main):
+            head = _head_check(main, path, branch, ctx["tip"])   # rejoué au plus près du retrait
+            if not head["ok"]:
+                raise _Refusal(head["name"], head["detail"], checks=res["checks"])
             _git(main, "worktree", "remove", path)
             removed = True
     if ctx["tip"] is not None and _branch_tip(main, branch) is not None:
@@ -1284,13 +1330,74 @@ def _t_close_not_aborted_unchanged(tmp: str) -> None:
     fx.battle(worktree=fx.wt_block(res), delivery={"pr_state": "open"}, phases={"reflect": {"status": "done"}})
     cc = close_check(fx.main, "B")
     assert _checks(cc)["pr_merged"] is False and "unpushed" not in _checks(cc), cc
-    assert "worktree_on_branch" not in _checks(cc), cc
+    # GH#159 : le mode livré ne gagne pas les contrôles propres à l'abandon ; la perte d'un HEAD
+    # détaché y est couverte par `worktree_head_reachable`, commun aux deux modes (B13).
+    assert "worktree_on_branch" not in _checks(cc) and _checks(cc)["worktree_head_reachable"], cc
     out = close(fx.main, "B")
     assert not out["ok"] and out["reason"] == "pr_merged", out
     assert os.path.isdir(res["path"]) and _branch_tip(fx.main, res["branch"]) is not None
     fx.battle(aborted={"at": "T", "reason": None}, delivery={"pr_state": "open"})  # abandonnée sans worktree
     out = close(fx.main, "B")
     assert not out["ok"] and out["reason"] in ("pr_merged", "reflect_pending", "contained"), out
+
+
+def _t_close_detached_unreachable(tmp: str) -> None:
+    """B13 : battle livrée (non abandonnée), worktree propre en HEAD détaché portant un commit
+    qu'aucune ref ne contient : close refuse et ne supprime rien ; une branche posée sur ce HEAD
+    (ref qui survit au close) lève le refus."""
+    fx, res = _merged_fx(tmp)
+    wt = res["path"]
+    fx.git(wt, "checkout", "-q", "--detach")
+    assert close_check(fx.main, "B")["ok"], "HEAD détaché sur le tip : couvert par contained"
+    lost = fx.commit_in(wt, "extra.txt")
+    cc = close_check(fx.main, "B")
+    assert not cc["ok"] and _checks(cc)["worktree_head_reachable"] is False, cc
+    assert _checks(cc)["contained"] and _checks(cc)["worktree_clean"], cc
+    out = close(fx.main, "B")
+    assert not out["ok"] and out["reason"] == "worktree_head_reachable" and lost[:12] in out["detail"], out
+    assert os.path.isdir(wt) and _branch_tip(fx.main, res["branch"]) is not None
+    p = subprocess.run([sys.executable, os.path.abspath(__file__), "close", "--battle", "B"],
+                       cwd=fx.main, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert p.returncode == 2 and json.loads(p.stdout)["reason"] == "worktree_head_reachable", (p.stdout, p.stderr)
+    fx.git(wt, "branch", "keep/extra")
+    out = close(fx.main, "B")
+    assert out["ok"] and out["removed"] and out["branch_deleted"], out
+    assert _branch_tip(fx.main, "keep/extra") == lost and not os.path.exists(wt)
+
+
+def _t_create_copy_failure(tmp: str) -> None:
+    """B16 : une copie `.worktreeinclude` impossible après `worktree add` est une entrée `skipped`
+    (exit 0), pas une trace ; le rejeu la rapporte de nouveau puis la réussit une fois réparée."""
+    if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return                                            # droits POSIX non opposables
+    fx = _Fx(tmp)
+    env = os.path.join(fx.main, ".env")
+    fx.write(fx.main, ".env", "SECRET=1\n")
+    fx.write(fx.main, "appsettings.Development.json", "{}\n")
+    os.chmod(env, 0)
+
+    def cli() -> dict:
+        p = subprocess.run([sys.executable, os.path.abspath(__file__), "create", "--battle", "B"],
+                           cwd=fx.main, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+        return json.loads(p.stdout)
+
+    try:
+        res = cli()
+        assert res["ok"] and res["created"] and res["copied"] == ["appsettings.Development.json"], res
+        why = {s["path"]: s["why"] for s in res["skipped"]}
+        assert why.get(".env", "").startswith("copie impossible"), res
+        wt = res["path"]
+        assert os.path.isdir(wt) and not os.path.lexists(os.path.join(wt, ".env"))
+        again = cli()                                     # rejeu : l'échec reste visible
+        assert again["created"] is False and again["copied"] == [], again
+        assert [s["path"] for s in again["skipped"] if s["why"] != "chemin réservé"] == [".env"], again
+    finally:
+        os.chmod(env, 0o644)
+    healed = cli()
+    assert healed["created"] is False and healed["copied"] == [".env"], healed
+    assert all(s["why"] == "chemin réservé" for s in healed["skipped"]), healed
+    assert open(os.path.join(wt, ".env"), encoding="utf-8").read() == "SECRET=1\n"
 
 
 def _t_close_aborted_stale_remote(tmp: str) -> None:
