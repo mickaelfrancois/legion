@@ -270,7 +270,7 @@ précondition. Le script vérifie chaque transition de phase (ex. `build` — y 
 tant que le plan n'est pas `accept*` **et** approuvé : `phases.plan.approved_at`), écrit de façon
 atomique (temp + `os.replace`) et resynchronise le shard fleet. `abort [--reason]` marque une
 battle comme abandonnée (`aborted = {at, reason}`) : refusé si la battle est close ou déjà
-abandonnée ; ensuite seul `validate` passe et le pointeur `active-battle` est vidé si
+abandonnée ; ensuite seuls `validate` et `session-status` passent et le pointeur `active-battle` est vidé si
 elle était active. Il porte aussi la **source
 unique** des profils (`PROFILES`, dont `init` dérive `required_gates`) et de
 l'heuristique qui ajoute `security` à `required_gates` sur slice sensible
