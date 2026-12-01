@@ -3,7 +3,8 @@ global a chaque ecriture de son battle.json.
 
 Multi-repo : chaque depot est autonome (etat local `.legion/`). L'index global
 vit dans `~/.claude/legion/fleet.d/` (base surchargeable via env var
-`LEGION_FLEET`), lu par `/fleet` et par toute UI.
+`LEGION_FLEET`, regle unique dans `scripts/fleet_paths.py` : dossier de base, ou
+dossier parent d'une valeur en `.json`), lu par `/fleet` et par toute UI.
 
 Declencheur : un Edit/Write/MultiEdit dont le `file_path` se termine par
 `battle.json` sous `.legion/battles/<id>/`. On (re)calcule la phase courante et
@@ -44,6 +45,7 @@ try:
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     from battle_state import PHASES as _PHASES, is_aborted as _is_aborted
+    import fleet_paths as _fleet_paths  # regle unique LEGION_FLEET (stdlib seule)
     PHASE_ORDER = list(_PHASES)
 except Exception as _exc:  # ImportError, SyntaxError du module... jamais planter a l'import
     _IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
@@ -52,23 +54,35 @@ except Exception as _exc:  # ImportError, SyntaxError du module... jamais plante
     def _is_aborted(battle) -> bool:  # repli (GH#75) : même règle que battle_state.is_aborted
         return isinstance(battle, dict) and battle.get("aborted") is not None
 
+    class _FleetPathsUnavailable:  # installation incomplete : main() sort avant tout appel
+        def __getattr__(self, name):
+            raise RuntimeError(f"fleet_paths indisponible ({_IMPORT_ERROR})")
+
+    _fleet_paths = _FleetPathsUnavailable()
+
 
 def _state_base() -> Path:
-    """Racine du state global. `LEGION_FLEET` (historiquement le chemin du
-    fichier `fleet.json`) en fixe le dossier parent ; sinon le namespace fige."""
-    override = os.environ.get("LEGION_FLEET")
-    return Path(override).parent if override else Path.home() / ".claude" / "legion"
+    """Racine du state global (`LEGION_FLEET`, regle de `scripts/fleet_paths.py`)."""
+    return _fleet_paths.fleet_base()
 
 
 def _fleet_dir() -> Path:
     """Dossier des shards (un fichier JSON par battle)."""
-    return _state_base() / "fleet.d"
+    return _fleet_paths.fleet_dir()
 
 
 def _legacy_fleet_path() -> Path:
     """Ancien fichier unique, lu/migre puis supprime."""
-    override = os.environ.get("LEGION_FLEET")
-    return Path(override) if override else _state_base() / "fleet.json"
+    return _fleet_paths.legacy_fleet_path()
+
+
+def _repo_key_path(repo_root: Path) -> str:
+    """`repo_path` canonique de la cle de shard (B23) : chemin absolu resolu, pour que
+    `--repo .` et le chemin absolu d'un meme depot visent le meme shard."""
+    try:
+        return str(Path(repo_root).resolve())
+    except OSError:
+        return str(Path(repo_root).absolute())
 
 
 def _shard_name(key: str) -> str:
@@ -151,7 +165,7 @@ def upsert(battle_dir: Path, repo_root: Path, fleet_dir: Path) -> bool:
     if battle is None:
         return False
     battle_id = battle.get("id") or battle_dir.name
-    repo_path = str(repo_root)
+    repo_path = _repo_key_path(repo_root)
     phases = battle.get("phases") or {}
     phase, status = _current_phase(phases)
     delivery = battle.get("delivery")
@@ -161,7 +175,7 @@ def upsert(battle_dir: Path, repo_root: Path, fleet_dir: Path) -> bool:
 
     entry = {
         "id": battle_id,
-        "repo": battle.get("repo") or repo_root.name,
+        "repo": battle.get("repo") or Path(repo_path).name,
         "repo_path": repo_path,
         "ticket": battle.get("ticket"),
         "title": battle.get("title"),
@@ -274,12 +288,17 @@ def main() -> int:
 
     try:
         data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError):
+    except (json.JSONDecodeError, EOFError, UnicodeDecodeError):
         return 0
 
-    if data.get("tool_name") not in WRITE_TOOLS:
+    # B26 : JSON valide mais pas de la forme attendue (`[]`, `null`, `tool_input` chaine,
+    # `file_path` null...) -> on ignore, jamais d'exception (exit 0).
+    if not isinstance(data, dict) or data.get("tool_name") not in WRITE_TOOLS:
         return 0
-    file_path = (data.get("tool_input") or {}).get("file_path", "")
+    tool_input = data.get("tool_input")
+    file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+    if not isinstance(file_path, str) or not file_path:
+        return 0
     battle_dir = _battle_dir_from_path(file_path)
     if battle_dir is None:
         return 0
@@ -333,6 +352,99 @@ def _t_upsert_pr_fields() -> None:
         assert s["pr_state"] == "open" and "ci" in s and s["ci"] is None, s
         s = shard_for("b4", "chaine")   # delivery malforme : jamais d'exception
         assert s["pr_url"] is None and "ci" not in s, s
+
+
+def _t_repo_key_normalized() -> None:
+    """B23 : `--repo .` (relatif) et chemin absolu d'un meme depot -> UN seul shard."""
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d).resolve()
+        repo = base / "r"
+        bp = repo / ".legion" / "battles" / "b1"
+        bp.mkdir(parents=True)
+        (bp / "battle.json").write_text(json.dumps(
+            {"id": "b1", "phases": {"build": {"status": "in_progress"}}}), encoding="utf-8")
+        fleet_dir = base / "fleet.d"
+        cwd = os.getcwd()
+        try:
+            os.chdir(repo)
+            assert upsert(Path(".legion/battles/b1"), Path("."), fleet_dir)
+        finally:
+            os.chdir(cwd)
+        assert upsert(bp, repo, fleet_dir)
+        assert upsert(bp, base / "r" / ".." / "r", fleet_dir)
+        shards = list(fleet_dir.glob("*.json"))
+        assert len(shards) == 1, shards
+        entry = _read_json(shards[0])
+        assert entry["repo_path"] == str(repo) and entry["repo"] == "r", entry
+
+
+def _run_main(stdin_text: str) -> int:
+    _argv, sys.argv = sys.argv, [sys.argv[0]]
+    _stdin, sys.stdin = sys.stdin, io.StringIO(stdin_text)
+    try:
+        return main()
+    finally:
+        sys.stdin, sys.argv = _stdin, _argv
+
+
+def _t_stdin_not_object() -> None:
+    """B26 : JSON valide mais pas de la forme attendue -> exit 0, rien d'ecrit."""
+    prev = os.environ.get("LEGION_FLEET")
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["LEGION_FLEET"] = d
+            for raw in ("[]", "null", "42", '"x"',
+                        '{"tool_name": "Write", "tool_input": "chaine"}',
+                        '{"tool_name": "Write", "tool_input": {"file_path": null}}',
+                        '{"tool_name": "Write", "tool_input": {"file_path": 3}}',
+                        '{"tool_name": "Write", "tool_input": null}'):
+                assert _run_main(raw) == 0, raw
+            assert not list(Path(d).rglob("*.json")), list(Path(d).rglob("*"))
+    finally:
+        if prev is None:
+            os.environ.pop("LEGION_FLEET", None)
+        else:
+            os.environ["LEGION_FLEET"] = prev
+
+
+def _t_cross_readers_same_base() -> None:
+    """Contrat partage : sous une meme valeur de LEGION_FLEET (dossier canonique ou ancien
+    chemin de fleet.json), le hook ecrit le shard la ou eval.py le lit, et plugin_retex.py
+    ecrit son journal sous la meme base. CLI reels (subprocess)."""
+    import subprocess
+    scripts = _SCRIPTS_DIR
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d).resolve()
+        bp = root / "repo" / ".legion" / "battles" / "bx"
+        bp.mkdir(parents=True)
+        (bp / "battle.json").write_text(json.dumps(
+            {"id": "bx", "phases": {"reflect": {"status": "done"}}}), encoding="utf-8")
+        entries = root / "entries.json"
+        entries.write_text(json.dumps([{"plugin": "legion", "observation": "o",
+                                        "suggestion": "s"}]), encoding="utf-8")
+        for value, base in ((root / "b0", root / "b0"),
+                            (root / "b1" / "fleet.json", root / "b1")):
+            env = dict(os.environ, LEGION_FLEET=str(value))
+            hook = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve())],
+                input=json.dumps({"tool_name": "Write",
+                                  "tool_input": {"file_path": str(bp / "battle.json")}}),
+                capture_output=True, text=True, env=env, timeout=60)
+            assert hook.returncode == 0, hook.stderr
+            shards = list((base / "fleet.d").glob("*.json"))
+            assert len(shards) == 1, (value, list(root.rglob("*")))
+            probe = subprocess.run(
+                [sys.executable, "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import eval as e; "
+                 "print(len(e._iter_shards()))", str(scripts)],
+                capture_output=True, text=True, env=env, timeout=60)
+            assert probe.returncode == 0 and probe.stdout.strip() == "1", (value, probe)
+            retex = subprocess.run(
+                [sys.executable, str(scripts / "plugin_retex.py"), "append",
+                 "--file", str(entries)],
+                capture_output=True, text=True, env=env, timeout=60)
+            assert retex.returncode == 0, retex.stderr
+            assert (base / "plugin-retex.jsonl").is_file(), (value, list(root.rglob("*")))
 
 
 def _self_test() -> int:
@@ -437,6 +549,9 @@ def _self_test() -> int:
 
     _t_upsert_aborted()
     _t_upsert_pr_fields()
+    _t_repo_key_normalized()
+    _t_stdin_not_object()
+    _t_cross_readers_same_base()
     print("OK: fleet_sync self-test passed", file=sys.stderr)
     return 0
 

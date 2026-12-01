@@ -5,16 +5,42 @@ namespace IA.Legatus.Services;
 public static class LegionPaths
 {
     private const string FleetEnvVar = "LEGION_FLEET";
+    private static readonly char[] GlobChars = ['*', '?', '['];
 
-    // Base location: LEGION_FLEET if set, else %USERPROFILE%/.claude/legion.
-    public static string BaseDirectory()
+    // Base location (doc §2). Mirrors plugins/legion/scripts/fleet_paths.py exactly:
+    // - LEGION_FLEET unset/blank        -> %USERPROFILE%/.claude/legion
+    // - value ending in ".json" (legacy fleet.json path, case-insensitive) -> its parent
+    // - value containing a glob (*, ?, [) -> first glob-free ancestor, minus a trailing fleet.d
+    // - otherwise                        -> the value itself is the base directory
+    // Decided on the suffix, never on whether the path exists.
+    public static string BaseDirectory() => ResolveBase(Environment.GetEnvironmentVariable(FleetEnvVar));
+
+    internal static string ResolveBase(string? value)
     {
-        var baseDir = Environment.GetEnvironmentVariable(FleetEnvVar);
-        if (!string.IsNullOrWhiteSpace(baseDir))
-            return baseDir;
+        var raw = value?.Trim();
+        if (string.IsNullOrEmpty(raw))
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return Path.Combine(home, ".claude", "legion");
+        }
 
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return Path.Combine(home, ".claude", "legion");
+        if (raw.IndexOfAny(GlobChars) >= 0)
+        {
+            var path = raw;
+            while (path.IndexOfAny(GlobChars) >= 0)
+            {
+                var parent = Path.GetDirectoryName(path);
+                if (string.IsNullOrEmpty(parent) || parent == path)
+                    return string.Empty;
+                path = parent;
+            }
+            return Path.GetFileName(path) == "fleet.d" ? Path.GetDirectoryName(path) ?? path : path;
+        }
+
+        if (raw.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+            return Path.GetDirectoryName(raw) ?? raw;
+
+        return raw;
     }
 
     // The sharded index directory <base>/fleet.d/ — one <sha1>.json per battle (doc §2).

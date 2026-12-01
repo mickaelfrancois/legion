@@ -7,7 +7,10 @@
     A shard (fleet.d/<sha1>.json) is a projection of a battle's battle.json (+ usage.jsonl
     for tokens/skills). The legion orchestrator is the only writer of the REAL index, so
     this script writes into an isolated test directory by default; point the app at it with
-    LEGION_FLEET=<OutputBase>.
+    LEGION_FLEET=<OutputBase>. LEGION_FLEET is the base directory for the plugin hook, its
+    scripts and the UI alike (a value ending in .json means its parent directory; see
+    plugins/legion/docs/ui-integration.md section 2), so the real hook would write the same
+    <OutputBase>/fleet.d/.
 
 .PARAMETER BattlePath
     Zero or more paths, each a repo root (containing .legion) or a .legion folder.

@@ -115,7 +115,7 @@ Run the **REFLECT** phase. Arguments: `$ARGUMENTS`
 
    > **Order matters.** The out-of-repo writes that follow — the memory write (step 5,
    > `~/.claude/projects/<slug>/memory/`), the central RETEX journal (step 6,
-   > `~/.claude/legion/plugin-retex.jsonl`), and the opportunity issues (step 7,
+   > `~/.claude/legion/plugin-retex.jsonl`, base overridable via `$LEGION_FLEET`), and the opportunity issues (step 7,
    > `gh issue create` on the target repo) — all land **outside the repo**.
    > `guard.py` now exempts the memory path, but closing the battle here first means
    > the perimeter is already released as a second safety net (RETEX: the memory
@@ -153,7 +153,8 @@ Run the **REFLECT** phase. Arguments: `$ARGUMENTS`
    `--battle`/`--repo` stay as they are.
 
    If the tooling did not get in the way (`RAS`), skip this — write nothing. This
-   journal (`~/.claude/legion/plugin-retex.jsonl`) is how plugin improvements are
+   journal (`~/.claude/legion/plugin-retex.jsonl`, same base as the fleet index —
+   `$LEGION_FLEET` if set) is how plugin improvements are
    prioritized across all battles; the Legatus UI surfaces the open ones on its
    **RETEX** page (`/retex`), and the CLI lists them with `plugin_retex.py list`.
    Each entry has a stable **id**: once a suggestion is acted on (plugin change

@@ -104,4 +104,4 @@ chemins en argument (racine de repo ou dossier `.legion`) :
 ## Configuration
 | Variable | Rôle | Défaut |
 |---|---|---|
-| `LEGION_FLEET` | dossier de base dont on dérive `…/fleet.d/` | `~/.claude/legion` (`%USERPROFILE%\.claude\legion` sous Windows) |
+| `LEGION_FLEET` | dossier de base dont on dérive `…/fleet.d/` et `…/plugin-retex.jsonl` ; compat : une valeur en `.json` (ancien chemin de `fleet.json`) vaut son dossier parent. Même règle que le plugin (`plugins/legion/docs/ui-integration.md` §2) | `~/.claude/legion` (`%USERPROFILE%\.claude\legion` sous Windows) |

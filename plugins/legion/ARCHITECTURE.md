@@ -283,7 +283,10 @@ n'éditent plus `battle.json` à la main.
 
 Index des battles **à travers les repos** (actives ET clôturées). Point d'entrée
 unique pour tout consommateur (`/fleet`, une UI). **Un fichier par battle** :
-`fleet.d/<sha1(repo_path::id)>.json`. Base surchargeable via `LEGION_FLEET`.
+`fleet.d/<sha1(repo_path::id)>.json`. Base surchargeable via `LEGION_FLEET` (un
+dossier ; une valeur en `.json` vaut son dossier parent — règle unique
+`scripts/fleet_paths.py`, `docs/ui-integration.md` §2), qui fixe aussi l'emplacement du
+journal `plugin-retex.jsonl`. `repo_path` est le chemin absolu résolu du repo.
 
 **Pourquoi des shards et pas un fichier unique ?** Plusieurs sessions Claude tournent
 en parallèle (1 par repo). Un `fleet.json` partagé impliquait un read-modify-write →

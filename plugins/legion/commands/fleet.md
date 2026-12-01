@@ -4,7 +4,8 @@ argument-hint: (no args = active) | all | prune | stale=<hours>
 ---
 
 Show the **fleet**: every battle tracked across repos, from the global shard index
-`~/.claude/legion/fleet.d/` (base overridable via `$LEGION_FLEET`).
+`~/.claude/legion/fleet.d/` (base overridable via `$LEGION_FLEET`: a base directory,
+or the parent of a value ending in `.json` — see `docs/ui-integration.md` §2).
 Arguments: `$ARGUMENTS`
 
 1. **Read the index** = read **every** `fleet.d/*.json` file; each file is one
