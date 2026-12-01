@@ -41,7 +41,9 @@ le bit exécutable est ignoré sous `core.fileMode=false` —, un fichier suppri
 worktree est conservé (`kept`). Si la preuve tient : `git worktree remove --force` (jamais deux
 `--force` : un worktree verrouillé est conservé), puis `git branch -D` seulement pour la branche
 extraite par ce worktree, si aucun autre worktree ne l'a extraite et si ce n'est pas la branche
-courante du principal. Un refus est non bloquant pour l'orchestrateur (warning).
+courante du principal (`git branch -D -- <nom>`, suppression vérifiée : un échec sort `ok:false` +
+`branch_errors`, le worktree restant retiré). Un refus est non bloquant pour l'orchestrateur
+(warning).
 
 Sous-commande `base` (avant le lot, depuis la racine du principal) : fige l'arbre de travail du
 principal, non commité et fichiers non suivis compris, en un commit **sans ref** (index
@@ -534,18 +536,24 @@ def _remove_one(main: str, root: str, sid: str, wt: str,
     elif any(e["path"] != wt and e["branch"] == branch for e in entries):
         out["branch_kept"] = "branche extraite dans un autre worktree"
     else:
-        rc, _, err = _run(main, "branch", "-D", short)
-        if rc == 0:
+        # `--` : un nom de branche commençant par `-` n'est jamais lu comme une option (S10) ;
+        # la suppression est vérifiée, un échec n'est jamais silencieux (`branch_error`).
+        rc, _, err = _run(main, "branch", "-D", "--", short)
+        gone = _run(main, "rev-parse", "--verify", "-q", f"refs/heads/{short}")[0] != 0
+        if rc == 0 and gone:
             out["branch"] = short
         else:
-            out["branch_kept"] = f"git branch -D a échoué : {err.strip().splitlines()[0] if err.strip() else rc}"
+            why = err.strip().splitlines()[0] if err.strip() else f"code {rc}, branche toujours présente"
+            out["branch_kept"] = f"git branch -D a échoué : {why}"
+            out["branch_error"] = True
     return out, None
 
 
 def cleanup_batch(cwd: str, base: str, pairs: list[tuple[str, str]], battle: str | None = None,
                   root: str | None = None) -> dict:
-    """Cœur de `cleanup` ; ne lève jamais. `ok` vaut vrai si aucun worktree n'est conservé. La
-    preuve se fait contre l'arbre d'intégration (`root`)."""
+    """Cœur de `cleanup` ; ne lève jamais. `ok` vaut vrai si aucun worktree n'est conservé et si
+    aucune suppression de branche n'a échoué (`branch_errors` : worktrees concernés). La preuve se
+    fait contre l'arbre d'intégration (`root`)."""
     removed: list[dict] = []
     kept: list[dict] = []
     ctx_root: str | None = None
@@ -575,7 +583,12 @@ def cleanup_batch(cwd: str, base: str, pairs: list[tuple[str, str]], battle: str
     except Exception as exc:  # noqa: BLE001 - contrat : jamais d'exception non rattrapée
         return {"ok": False, "fault": True, "reason": f"{type(exc).__name__}: {exc}",
                 "removed": removed[:_MAX_LIST], "kept": kept[:_MAX_LIST]}
-    return {"ok": not kept, "removed": removed[:_MAX_LIST], "kept": kept[:_MAX_LIST], "root": ctx_root}
+    failed = [r["worktree"] for r in removed if r.get("branch_error")]
+    res = {"ok": not kept and not failed, "removed": removed[:_MAX_LIST], "kept": kept[:_MAX_LIST],
+           "root": ctx_root}
+    if failed:
+        res["branch_errors"] = failed[:_MAX_LIST]
+    return res
 
 
 # --- commandes base et align ---------------------------------------------------------------
@@ -762,6 +775,19 @@ def _parse_batch(rest: list[str]) -> tuple[str, list[tuple[str, str]], str | Non
     return base, opts["pairs"], opts.get("--battle"), opts.get("--root")
 
 
+def _emit(res: dict) -> None:
+    """JSON sur stdout. Un chemin non UTF-8 arrive en surrogates (`os.fsdecode`) que l'encodage
+    UTF-8 de stdout refuse : repli `ensure_ascii` (échappements JSON ASCII, relus à l'identique
+    par `json.loads`). Sans ce repli, `apply` écrivait l'arbre puis sortait en trace, exit 1, sans
+    `applied[].files` (B12)."""
+    text = json.dumps(res, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(res, ensure_ascii=True)
+    print(text)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--self-test" in args:
@@ -771,7 +797,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(opts, str):
             return _usage("base [--battle <id> [--root <worktree>]] : " + opts)
         res = base_batch(os.getcwd(), opts.get("--battle"), opts.get("--root"))
-        print(json.dumps(res, ensure_ascii=False))
+        _emit(res)
         return 0 if res["ok"] else 2
     if args and args[0] == "align":
         opts = _parse_opts(args[1:], ("--base", "--battle"))
@@ -782,7 +808,7 @@ def main(argv: list[str] | None = None) -> int:
         if base is None or not ac._COMMIT_RE.fullmatch(base):
             return _usage("align --base <sha hexadécimal complet> [--battle <id>]")
         res = align_worktree(os.getcwd(), base, opts.get("--battle"))
-        print(json.dumps(res, ensure_ascii=False))
+        _emit(res)
         return 0 if res["ok"] else 2
     if not args or args[0] not in ("apply", "cleanup"):
         return _usage("sous-commande attendue : base | align | apply | cleanup | --self-test")
@@ -791,7 +817,7 @@ def main(argv: list[str] | None = None) -> int:
         return _usage(f"{args[0]} --base <sha> [--battle <id> [--root <worktree>]] --slice <id> "
                       f"<worktree> [...] : " + parsed)
     res = (apply_batch if args[0] == "apply" else cleanup_batch)(os.getcwd(), *parsed)
-    print(json.dumps(res, ensure_ascii=False))
+    _emit(res)
     return 0 if res["ok"] else 2
 
 
@@ -1284,6 +1310,59 @@ def _t_f22_cleanup_mode_lost() -> None:
         rc, out, _ = fx.cleanup(("slice-1", fx.w1))
         assert rc == 0 and out["kept"] == [] and fx.w1 not in fx.worktrees(), out
     _with_fx("F22", body)
+
+
+def _t_f24_non_utf8_path() -> None:
+    """B12 : un nom de fichier non UTF-8 (surrogates après `os.fsdecode`) ne fait plus planter la
+    sortie d'`apply` après l'écriture : JSON relisible, exit 0, `applied[].files` complet."""
+    def body(fx: _Fx, tmp: str) -> None:
+        raw = b"caf" + bytes([0xE9]) + b".txt"
+        try:
+            with open(os.path.join(os.fsencode(fx.w1), b"src", raw), "wb") as fh:
+                fh.write(b"x\n")
+        except OSError:
+            print("SKIP: F24 (noms non UTF-8 refusés par le système de fichiers)", file=sys.stderr)
+            return
+        rc, out, err = fx.apply(("slice-1", fx.w1))
+        name = "src/" + os.fsdecode(raw)
+        assert rc == 0 and out.get("ok") is True, (rc, out, err[-300:])
+        assert out["applied"][0]["files"] == [{"status": "A", "path": name}], out
+        assert raw in os.listdir(os.path.join(os.fsencode(fx.main), b"src"))
+    _with_fx("F24", body)
+
+
+def _t_f25_cleanup_branch_dash_and_failure() -> None:
+    """S10 : une branche dont le nom commence par `-` est supprimée (jamais lue comme option) ; un
+    échec de suppression de branche sort `ok:false` + `branch_errors`, jamais `ok:true` en silence."""
+    if os.name == "nt":
+        print("SKIP: F25 (droits POSIX)", file=sys.stderr)
+        return
+
+    def body(fx: _Fx, tmp: str) -> None:
+        fx.git(fx.main, "worktree", "remove", "--force", fx.wt_out)
+        fx.write(fx.w1, "src/n.txt", "n\n")
+        fx.git(fx.w1, "update-ref", "refs/heads/--edit-description", "HEAD")
+        fx.git(fx.w1, "symbolic-ref", "HEAD", "refs/heads/--edit-description")
+        fx.git(fx.w2, "checkout", "-q", "-b", "harness/locked")
+        fx.write(fx.w2, "docs/m.txt", "m\n")
+        rc, out, _ = fx.apply(*fx.both())
+        assert rc == 0, out
+        fx.set_battle(statuses=("done", "done"))
+        refdir = os.path.join(fx.main, ".git", "refs", "heads", "harness")
+        assert os.path.isfile(os.path.join(refdir, "locked")), os.listdir(os.path.dirname(refdir))
+        os.chmod(refdir, 0o555)                       # suppression de harness/locked impossible
+        try:
+            rc, out, _ = fx.cleanup(*fx.both())
+        finally:
+            os.chmod(refdir, 0o755)
+        assert rc == 2 and out["ok"] is False and out["kept"] == [], (rc, out)
+        by = {r["slice"]: r for r in out["removed"]}
+        assert by["slice-1"]["branch"] == "--edit-description" and not by["slice-1"].get("branch_error"), by
+        assert by["slice-2"]["branch"] is None and by["slice-2"]["branch_error"] is True, by
+        assert out["branch_errors"] == [fx.w2], out
+        assert "--edit-description" not in fx.branches() and "harness/locked" in fx.branches()
+        assert fx.w1 not in fx.worktrees() and fx.w2 not in fx.worktrees()
+    _with_fx("F25", body)
 
 
 def _t_b1_base_nominal() -> None:
@@ -1967,7 +2046,8 @@ _TESTS = (_t_import_smoke, _t_f1_nominal, _t_f2_order, _t_f3_overlap, _t_f4_dirt
           _t_f11_slice_problems, _t_f12_fail_closed, _t_f13_nested_repo, _t_f14_state_untouched,
           _t_f15_integrity_envelope, _t_f16_cleanup_nominal, _t_f17_cleanup_before_apply,
           _t_f18_cleanup_branch_kept, _t_f19_usage, _t_f20_bounded_output, _t_f21_mode_and_symlink,
-          _t_f22_cleanup_mode_lost, _t_b1_base_nominal, _t_b2_base_clean_fallback,
+          _t_f22_cleanup_mode_lost, _t_f24_non_utf8_path, _t_f25_cleanup_branch_dash_and_failure,
+          _t_b1_base_nominal, _t_b2_base_clean_fallback,
           _t_b3_base_unignored_state, _t_b4_base_invariants, _t_b5_base_nested_repo,
           _t_b6_base_context, _t_a1_align_nominal, _t_a2_align_branch, _t_a3_align_refusals,
           _t_a4_align_base_is_head, _t_e1_end_to_end, _t_e2_not_aligned,
