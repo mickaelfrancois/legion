@@ -33,6 +33,13 @@ public sealed class MarkdownRenderer
             if (!LinkPolicy.IsSafeMarkdownUrl(link.Url))
                 Neutralize(link);
         }
+        // CommonMark autolinks (<javascript:alert(1)>) are a separate node type from LinkInline
+        // and would otherwise bypass the policy: any scheme matching [A-Za-z][A-Za-z0-9+.-]{1,31}: is accepted.
+        foreach (var auto in document.Descendants<AutolinkInline>().ToList())
+        {
+            if (!auto.IsEmail && !LinkPolicy.IsSafeMarkdownUrl(auto.Url))
+                auto.ReplaceBy(new LiteralInline(auto.Url));
+        }
         return (MarkupString)document.ToHtml(Pipeline);
     }
 
