@@ -20,9 +20,15 @@ Set the write perimeter of the **active battle**. Arguments: `$ARGUMENTS`
      ```
    - otherwise → set `guard.allow` to the **exact list of globs** provided
      (repo-relative, e.g. `src/Billing.Api/** tests/**`). Do not invent globs — use
-     what the user gave:
+     what the user gave. **Validate every glob before any shell call** (never substitute
+     `$ARGUMENTS` raw into a command): it must be a path relative to the repo, with no
+     `..` segment, not absolute (no leading `/`, no drive letter, no `~`), made only of
+     the characters `[A-Za-z0-9._/*?{}\-]`. Anything else (space, quote, `;`, `|`, `&`,
+     `$`, backtick, `<`, `>`, `(`, `)`, newline…): refuse it, say why, and ask the user
+     again; run nothing. Pass each validated glob **between single quotes**, so the
+     shell never expands it:
      ```bash
-     python "${CLAUDE_PLUGIN_ROOT}/scripts/battle_state.py" set-guard --allow <glob> [<glob> ...] --battle <id>
+     python "${CLAUDE_PLUGIN_ROOT}/scripts/battle_state.py" set-guard --allow '<glob>' ['<glob>' ...] --battle <id>
      ```
    (`python3` when `python` is absent.) Never edit `battle.json` by hand: the script
    validates, writes atomically and resyncs the fleet. Exit `2` = refused → relay the

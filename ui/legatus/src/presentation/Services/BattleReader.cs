@@ -19,11 +19,11 @@ public sealed class BattleReader
 
         try
         {
-            await using var stream = File.OpenRead(path);
+            await using var stream = SharedFile.OpenRead(path);
             return await JsonSerializer.DeserializeAsync<BattleDetail>(stream, LegionJson.Options, ct);
         }
         catch (JsonException) { return null; }
-        catch (IOException) { return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
     // Reads a single artifact's raw Markdown; null if the file is absent (phase not reached).
@@ -35,8 +35,8 @@ public sealed class BattleReader
 
         try
         {
-            return await File.ReadAllTextAsync(path, ct);
+            return await SharedFile.ReadAllTextAsync(path, ct);
         }
-        catch (IOException) { return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 }

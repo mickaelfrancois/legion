@@ -81,9 +81,9 @@ Each `/battle <sub>` reads only the parts of its own phase, under `<plugin-root>
 | `start` | `A-start.md`, `checks.md` (delivery check of the `architect` gate); then, in the cascade, the parts of each phase reached |
 | `build` | `D-build.md`, `checks.md` |
 | `review` / `test` | `E-gates.md`, `checks.md` |
-| `deliver` | `G-deliver.md` |
+| `deliver` | `G-deliver.md`, and, when `battle.json.worktree` is present, the « Worktree mode » section of `checks.md` (that section only) |
 | `address` | `H-address.md`, `checks.md` (+ `E-gates.md` if the cascade is replayed) |
-| `resume` | `B-resume.md`, then the part(s) of the pending phase |
+| `resume` | `B-resume.md` (+ the « Worktree mode » section of `checks.md` when `battle.json.worktree` is present), then the part(s) of the pending phase |
 | `status` | `C-status.md` |
 | `close` | `J-close.md` |
 | `abort` | `I-abort.md` |
@@ -177,7 +177,7 @@ Toute correction déterministe se fait sans lui.
 | **2. Boucle non convergente** | Aucun FAIL ciblé résolu d'une tentative à l'autre (progrès = identité des FAIL, pas le compte brut), ou plafond atteint (2 tentatives/gate, 6 tentatives au global). | Escalade avec le détail : gate, FAIL résolus/persistants/nouveaux, tentatives effectuées. |
 | **3. Déviation du plan** | La correction requise sort du périmètre figé (slices de `plan.md` ou `guard.allow`), y compris une résolution de conflit (ronde conflit d'`address`) hors `guard.allow`. | Escalade : re-planification nécessaire. Ne pas modifier `plan.md` en cours de run. |
 | **4. Filets DELIVER déclenchés** | Base en retard sur `origin` **avec delta d'arbre intersectant** les fichiers touchés (un delta vide ou disjoint est waivé sans escalade — §G.0.a), remote vide, fichier hors whitelist, `.gitignore` auto-induit à arbitrer (§G.0). | Escalade : résoudre le filet d'abord, puis DELIVER peut reprendre. |
-| **5. Préflight défaillant** | `python` absent, `gh` absent/non authentifié, stack ambiguë (§A.preflight). | Escalade : résoudre l'environnement avant toute battle. |
+| **5. Préflight défaillant** | `python` absent ou stack ambiguë (bloquants) ; `gh` absent/non authentifié = avertissement (intake inline, slug sans `gh`), bloquant seulement si un besoin réel de `gh` subsiste (ex. `deliver` sans PR manuelle possible) (§A.preflight). | Escalade : résoudre l'environnement avant toute battle. |
 | **6. Faute d'écriture d'une gate** | `tree-verify` détecte une écriture d'une gate dans l'arbre (§E, contrôle d'intégrité de l'arbre). Le verdict ne compte pas. | Escalade : phase `blocked` sans verdict, ni nouvelle tentative ni restauration. Relayer `changed` / `out_of_scope` ; l'humain diagnostique l'agent (ou son propre éditeur). |
 | **7. Fusion du lot parallèle** | Le fan-in d'un lot `--auto` échoue : conflit (`overlap`, `dirty`, `apply`) rapporté par `fan_in.py apply`, ou vérification du projet rouge après la fusion (§D). Un refus hors périmètre reste en cas 3. | Escalade : slices du lot `blocked`, worktrees **conservés**. Relayer la slice, le type de conflit et les fichiers ; le lot est à re-découper (slices en réalité dépendantes), pas le périmètre à élargir. |
 | **8. Contexte saturé (proposition de reset)** | À un point de reset (T1, T2 ou T3, section « Reset de contexte »), `context_check.py measure` rend `propose: true` (contexte > 400k, aucune phase ni slice en cours) et l'humain n'a pas déjà refusé dans la session. | Écrire `resume-notes.md`, rendre la main avec la proposition `/clear` puis `/legion:battle resume <id>` ; sur « continuer », reprendre sans nouvelle proposition. Mesure impossible : aucune proposition, aucune erreur. |

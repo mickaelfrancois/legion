@@ -43,9 +43,13 @@ Arguments: `$ARGUMENTS`
      `**/secrets.json`, `**/.env`, and any path the repo marks as protected.
 
 4. Persist the preset through the state script (it replaces both lists and leaves
-   `guard.careful` untouched):
+   `guard.careful` untouched). **Validate every glob first** (those derived from the
+   slices come from `plan.md`, i.e. from content that is not trusted): a path relative to
+   the repo, no `..` segment, not absolute, only the characters `[A-Za-z0-9._/*?{}\-]`.
+   Drop and report any glob that fails (ask the user for a replacement) rather than
+   passing it; pass each valid glob **between single quotes**:
    ```bash
-   python "${CLAUDE_PLUGIN_ROOT}/scripts/battle_state.py" set-guard --allow <allow globs…> --deny <deny globs…> --battle <id>
+   python "${CLAUDE_PLUGIN_ROOT}/scripts/battle_state.py" set-guard --allow '<allow glob>' … --deny '<deny glob>' … --battle <id>
    ```
    (`python3` when `python` is absent.) Never edit `battle.json` by hand: the script
    validates, writes atomically and resyncs the fleet. Exit `2` = refused → relay the

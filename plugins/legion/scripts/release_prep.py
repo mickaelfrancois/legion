@@ -188,6 +188,16 @@ def _locate_toml(kind: str, text: str):
 
 
 _MSBUILD_VERSION = re.compile(r"<Version>\s*([^<\s]*)\s*</Version>")
+_MSBUILD_GROUP = re.compile(r"<PropertyGroup\b[^>]*>(.*?)</PropertyGroup\s*>", re.DOTALL)
+
+
+def _locate_msbuild(text: str):
+    """`<Version>` d'un `<PropertyGroup>` uniquement (jamais l'enfant d'un PackageReference)."""
+    for g in _MSBUILD_GROUP.finditer(text):
+        m = _MSBUILD_VERSION.search(g.group(1))
+        if m:
+            return (m.group(1), g.start(1) + m.start(1), g.start(1) + m.end(1))
+    return None
 
 
 def _locate(kind: str, text: str):
@@ -196,8 +206,7 @@ def _locate(kind: str, text: str):
     if kind in _TOML_SECTIONS:
         return _locate_toml(kind, text)
     if kind == "msbuild":
-        m = _MSBUILD_VERSION.search(text)
-        return (m.group(1), m.start(1), m.end(1)) if m else None
+        return _locate_msbuild(text)
     return None
 
 
@@ -291,6 +300,21 @@ def _classify(base_text: str, current_text: str, expected_text: str) -> str:
     if current_text == expected_text:
         return "applied"
     return "foreign"
+
+
+def _lf(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
+def _classify_eol(base_text: str, current_text: str, expected_text: str):
+    """Comme `_classify`, mais insensible aux fins de ligne (checkout CRLF : la base de
+    `git show` est LF, le disque CRLF). Retourne `(état, texte à écrire)` ; le texte écrit
+    reprend les fins de ligne du fichier courant."""
+    state = _classify(_lf(base_text), _lf(current_text), _lf(expected_text))
+    if current_text == base_text:
+        return state, expected_text
+    out = _lf(expected_text)
+    return state, out.replace("\n", "\r\n") if "\r\n" in current_text else out
 
 
 # --------------------------------------------------------------------------- E/S isolées
@@ -400,7 +424,8 @@ def _plan_changelog(root, repo, base, tracked, type_, level, subject, issue):
                if _uses_subsections(base_text) else None)
     expected = _insert_unreleased(base_text, entry, section)
     piece["entry"] = entry
-    return piece, _classify(base_text, cur, expected), expected
+    state, out = _classify_eol(base_text, cur, expected)
+    return piece, state, out
 
 
 def _plan_manifest(root, repo, base, tracked, level):
@@ -436,7 +461,8 @@ def _plan_manifest(root, repo, base, tracked, level):
         piece["status"] = "skipped_unparsable"
         return piece, None, None, f"Bump ignoré : {rel} illisible ({err})."
     expected = _replace_version(kind, text, old, new)
-    return piece, _classify(text, cur, expected), expected, None
+    state, out = _classify_eol(text, cur, expected)
+    return piece, state, out, None
 
 
 def compute(repo, title, body="", issue=None, explicit_default=None):
@@ -637,6 +663,27 @@ def _t_manifests() -> None:
     assert _manifest_kind("README.md") is None
 
 
+def _t_eol_msbuild() -> None:
+    # B17 : `<Version>` d'un PackageReference ignoré, celui du PropertyGroup pris
+    ms = ('<Project>\n  <ItemGroup>\n    <PackageReference Include="X">\n'
+          '      <Version>9.9.9</Version>\n    </PackageReference>\n  </ItemGroup>\n'
+          '  <PropertyGroup>\n    <Version>1.2.3</Version>\n  </PropertyGroup>\n</Project>\n')
+    assert _find_version("msbuild", ms) == "1.2.3"
+    out = _replace_version("msbuild", ms, "1.2.3", "1.3.0")
+    assert "<Version>9.9.9</Version>" in out and "<Version>1.3.0</Version>" in out
+    only_ref = ('<Project><ItemGroup><PackageReference Include="X"><Version>9.9.9</Version>'
+                '</PackageReference></ItemGroup></Project>')
+    assert _find_version("msbuild", only_ref) is None
+    # B15 : base LF, disque CRLF -> reconnu, écrit en CRLF
+    base, cur = "a\nb\n", "a\r\nb\r\n"
+    st, out = _classify_eol(base, cur, "a\nb\nc\n")
+    assert st == "base" and out == "a\r\nb\r\nc\r\n", (st, out)
+    assert _classify_eol(base, "a\r\nb\r\nc\r\n", "a\nb\nc\n")[0] == "applied"
+    assert _classify_eol(base, "a\r\nz\r\n", "a\nb\nc\n")[0] == "foreign"
+    st, out = _classify_eol(base, base, "a\nb\nc\n")
+    assert st == "base" and out == "a\nb\nc\n"
+
+
 def _t_changelog() -> None:
     e = _entry_line("new", False, "5")
     assert e == "- new (#5)"
@@ -815,6 +862,17 @@ def _t_integration(tmp: str) -> None:
         assert out["changelog"]["status"] == out["manifest"]["status"] == "skipped_foreign"
         assert len(out["notes"]) == 1, out["notes"]
         assert {p: _rd(rf, p) for p in both} == snap
+    # B15 : checkout CRLF (base git LF, disque CRLF) : appliqué, EOL du disque conservés
+    rw = _mk_repo(tmp, "crlf", both)
+    crlf_cl, crlf_pl = _CL.replace("\n", "\r\n"), _PLUGIN.replace("\n", "\r\n")
+    _put(rw, {"CHANGELOG.md": crlf_cl, _PLUGIN_PATH: crlf_pl})
+    out = analyze(rw, "feat: y", issue="7", write=True)
+    assert out["changelog"]["status"] == out["manifest"]["status"] == "applied", out
+    assert _rd(rw, _PLUGIN_PATH) == crlf_pl.replace("1.2.3", "1.3.0")
+    assert "- old\r\n- y (#7)\r\n" in _rd(rw, "CHANGELOG.md")
+    assert "\n" not in _rd(rw, "CHANGELOG.md").replace("\r\n", "")
+    again = analyze(rw, "feat: y", issue="7", write=True)
+    assert again["written"] == [] and again["manifest"]["status"] == "already_applied", again
     # plusieurs manifestes candidats
     ra = _mk_repo(tmp, "ambig", {_PLUGIN_PATH: _PLUGIN, "package.json": '{"version": "2.0.0"}\n',
                                  "CHANGELOG.md": _CL})
@@ -918,6 +976,7 @@ def _t_doc_deliver_release() -> None:
 def _self_test() -> int:
     _t_core()
     _t_manifests()
+    _t_eol_msbuild()
     _t_changelog()
     _t_doc_deliver_release()
     rc, _ = _git(["--version"], ".")

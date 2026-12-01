@@ -50,7 +50,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$PhaseOrder = @('think', 'plan', 'build', 'review', 'test', 'deliver', 'reflect')
+# Same order as PHASES in plugins/legion/scripts/battle_state.py (source of fleet_sync.py PHASE_ORDER).
+$PhaseOrder = @('think', 'plan', 'build', 'lint', 'review', 'test', 'security', 'deliver', 'address', 'reflect')
 
 function Write-Utf8([string] $path, [string] $content) {
     [System.IO.File]::WriteAllText($path, $content, $Utf8NoBom)
@@ -69,14 +70,6 @@ function Get-PhaseStatus($phases, [string] $name) {
     $p = $phases.PSObject.Properties[$name]
     if ($null -eq $p -or $null -eq $p.Value.status) { return $null }
     return [string] $p.Value.status
-}
-
-function Get-Verdict($phases, [string] $name) {
-    $p = $phases.PSObject.Properties[$name]
-    if ($null -eq $p) { return $null }
-    $verdict = $p.Value.PSObject.Properties['verdict']
-    if ($null -eq $verdict) { return $null }
-    return $verdict.Value
 }
 
 # Aggregate tokens + skills from a battle's usage.jsonl (sibling of battle.json), if present.
@@ -113,6 +106,8 @@ function ConvertTo-Shard([string] $battleJsonPath) {
     $repoPath = (Get-Item $battleJsonPath).Directory.Parent.Parent.Parent.FullName
     $repo = Split-Path -Leaf $repoPath
 
+    # Mirrors fleet_sync.py _current_phase: an in_progress phase wins, then blocked, then the
+    # last done one, else the first phase. Within a status the LAST phase of the pipeline wins.
     $blocked = $null; $inProgress = $null; $lastDone = $null
     foreach ($name in $PhaseOrder) {
         switch (Get-PhaseStatus $phases $name) {
@@ -121,17 +116,19 @@ function ConvertTo-Shard([string] $battleJsonPath) {
             'done' { $lastDone = $name }
         }
     }
-    $current = if ($blocked) { $blocked } elseif ($inProgress) { $inProgress } elseif ($lastDone) { $lastDone } else { 'think' }
+    $current = if ($inProgress) { $inProgress } elseif ($blocked) { $blocked } elseif ($lastDone) { $lastDone } else { $PhaseOrder[0] }
     $status = Get-PhaseStatus $phases $current
     if (-not $status) { $status = 'pending' }
 
-    $hasBadVerdict = $false
-    foreach ($name in $PhaseOrder) {
-        if ((Get-Verdict $phases $name) -in @('revise', 'reject')) { $hasBadVerdict = $true }
-    }
+    # Mirrors fleet_sync.py _battle_status: aborted (key present and non-null) beats closed
+    # (reflect done), which beats blocked (current phase blocked); otherwise active.
+    # No verdict is consulted: an old revise verdict does not block a battle by itself.
+    $abortedProp = $battle.PSObject.Properties['aborted']
+    $isAborted = ($null -ne $abortedProp) -and ($null -ne $abortedProp.Value)
     $battleStatus =
-    if ($blocked -or $hasBadVerdict) { 'blocked' }
+    if ($isAborted) { 'aborted' }
     elseif ((Get-PhaseStatus $phases 'reflect') -eq 'done') { 'closed' }
+    elseif ($status -eq 'blocked') { 'blocked' }
     else { 'active' }
 
     $updated = (Get-Item $battleJsonPath).LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ss+00:00")
@@ -202,10 +199,12 @@ $TitlePool = @('Endpoint de facturation récurrente', 'Rotation des clés de sig
 $ProfilePool = @('feature', 'security', 'feature', 'feature', 'spike', 'feature',
     'feature', 'feature', 'feature', 'hotfix', 'security', 'feature')
 $SkillByPhase = @{ think = @('plan'); plan = @('clean-architecture'); build = @('scaffold', 'ef-core', 'minimal-api');
-    review = @('code-review'); test = @('testing'); deliver = @('verify'); reflect = @('de-sloppify') }
-$ArtifactByPhase = @{ think = 'spec.md'; plan = 'plan.md'; build = 'build-report.md'; review = 'gate-review.md';
-    test = 'gate-test.md'; deliver = 'pr-body.md'; reflect = 'retro.md' }
-$GatePhases = @('plan', 'review', 'test')
+    lint = @(); review = @('code-review'); test = @('testing'); security = @('security-scan'); deliver = @('verify');
+    address = @(); reflect = @('de-sloppify') }
+$ArtifactByPhase = @{ think = 'spec.md'; plan = 'plan.md'; build = 'build-report.md'; lint = 'gate-lint.md';
+    review = 'gate-review.md'; test = 'gate-test.md'; security = 'gate-security.md'; deliver = 'pr-body.md';
+    address = 'pr-feedback.md'; reflect = 'retro.md' }
+$GatePhases = @('plan', 'lint', 'review', 'test', 'security')
 # Each scenario = how far the pipeline got + the current phase's status.
 $Scenarios = @(
     @{ phase = 'build'; status = 'in_progress' },

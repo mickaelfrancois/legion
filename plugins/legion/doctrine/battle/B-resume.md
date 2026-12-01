@@ -18,7 +18,7 @@ resumed battle: run `… battle_state.py session-status --battle <battle-id>` an
 `battle.json` has a `worktree` block (worktree mode), run
 `python "<plugin-root>/scripts/battle_worktree.py" where --battle <battle-id>`. `ok: true`
 means the worktree exists on its branch: go on from the main checkout (block « Worktree mode —
-working from the main checkout », §A.1 step 2b). `ok: false` carries `reason`: `missing` (the
+working from the main checkout » in `checks.md`, §A.1 step 2b). `ok: false` carries `reason`: `missing` (the
 worktree is gone) or `wrong_branch` (see `worktree_branch`): relay it and stop (escalation
 case 4). If `inside: true`, apply the recovery line of §A.1 step 2b. A battle **without** a
 `worktree` block (legacy or `--in-place`) resumes in place, as before.

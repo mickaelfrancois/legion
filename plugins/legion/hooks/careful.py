@@ -3,7 +3,7 @@ destructrices SANS bloquer.
 
 Active uniquement si une battle est active et que son `guard.careful` est vrai
 (pose par `/careful`). Dans ce mode, une commande Bash/PowerShell qui matche un
-motif destructeur declenche un avertissement stderr (exit 0 -- jamais de blocage,
+motif destructeur declenche un avertissement JSON stdout (systemMessage + additionalContext, exit 0 -- jamais de blocage,
 contrairement a `guard.py`). Objectif : faire reflechir, pas empecher.
 
 Analyse par segment de commande (B30) : options separees ou longues (`rm -r -f`,
@@ -282,6 +282,25 @@ def _t_careful_invalid_guard() -> None:
             assert _handle(rm, root) == (0, ""), raw
 
 
+def _t_careful_json_stdout() -> None:
+    """Payload reel en sous-processus : un seul objet JSON stdout, stderr vide ; surrogate toleré."""
+    rm = {"tool_name": "Bash", "tool_input": {"command": "rm -rf x"}}
+    with tempfile.TemporaryDirectory() as d:
+        root = _make_repo(d, "b1", '{"guard":{"careful":true}}')
+        proc = _run_hook(root, rm)
+        assert proc.returncode == 0 and proc.stderr == "", (proc.returncode, proc.stderr)
+        obj = json.loads(proc.stdout)
+        assert proc.stdout.count("\n") == 1, proc.stdout
+        msg = obj["systemMessage"]
+        assert "[careful]" in msg and "rm -rf" in msg, msg
+        assert obj["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": msg}, obj
+        quiet = _run_hook(root, {"tool_name": "Bash", "tool_input": {"command": "ls"}})
+        assert quiet.returncode == 0 and quiet.stdout == "" and quiet.stderr == ""
+    sur = "a" + chr(0xDCFF) + chr(0xE9)
+    assert json.loads(_warning_json(sur))["systemMessage"] == sur
+    assert chr(0xE9) in _warning_json(chr(0xE9))
+
+
 def _t_careful_import_fallback() -> None:
     global _IMPORT_ERROR
     saved, _IMPORT_ERROR = _IMPORT_ERROR, "ImportError: simule"
@@ -314,9 +333,9 @@ def _careful_worktree(careful: bool):
         proc = _run_hook(wt, rm)
         assert proc.returncode == 0, proc
         if careful:
-            assert "[careful]" in proc.stderr, proc.stderr  # C1
+            assert "[careful]" in proc.stdout and proc.stderr == "", (proc.stdout, proc.stderr)  # C1
         else:
-            assert proc.stderr == "", proc.stderr  # C2
+            assert proc.stdout == "" and proc.stderr == "", (proc.stdout, proc.stderr)  # C2
 
 
 def _t_careful_worktree_on() -> None:  # C1
@@ -362,12 +381,33 @@ def _self_test() -> int:
     _t_careful_nominal()
     _t_careful_invalid_guard()
     _t_careful_import_fallback()
+    _t_careful_json_stdout()
     _t_careful_worktree_on()
     _t_careful_worktree_off()
     _t_careful_session()
     _t_careful_not_git()
     print("OK: careful self-test passed", file=sys.stderr)
     return 0
+
+
+def _warning_json(message: str) -> str:
+    """Objet JSON PreToolUse (exit 0) : `systemMessage` (utilisateur) + `additionalContext` (modele).
+
+    stderr est invisible en exit 0 ; ensure_ascii=False, repli ensure_ascii=True si surrogate."""
+    obj = {"systemMessage": message,
+           "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": message}}
+    text = json.dumps(obj, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeError:
+        return json.dumps(obj, ensure_ascii=True)
+
+
+def _emit_warning(message: str) -> None:
+    """Un seul objet JSON sur stdout (exit 0)."""
+    sys.stdout.write(_warning_json(message) + "\n")
+    sys.stdout.flush()
 
 
 def main() -> int:
@@ -385,7 +425,7 @@ def main() -> int:
         root = cwd if _IMPORT_ERROR is not None else resolve_state_root(cwd)
         code, message = _handle(data, root)
         if message:
-            print(message, file=sys.stderr)
+            _emit_warning(message)
         return code  # ne bloque jamais
     except BaseException as exc:  # noqa: BLE001 - y compris RecursionError
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):

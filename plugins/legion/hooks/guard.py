@@ -2101,6 +2101,34 @@ def _emit(message: str) -> None:
             raise
 
 
+def _warning_json(message: str, event: str = "PreToolUse") -> str:
+    """Objet JSON (exit 0) : `systemMessage` (utilisateur) + `additionalContext` (modele).
+
+    ensure_ascii=False, repli ensure_ascii=True si le texte contient un surrogate."""
+    obj = {"systemMessage": message,
+           "hookSpecificOutput": {"hookEventName": event, "additionalContext": message}}
+    text = json.dumps(obj, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeError:
+        return json.dumps(obj, ensure_ascii=True)
+
+
+def _emit_warning(message: str) -> None:
+    """Avertissement non bloquant (exit 0) : UN objet JSON sur stdout, best-effort.
+
+    Vide -> rien. Un echec d'ecriture ne change jamais le code de sortie."""
+    if not message:
+        return
+    try:
+        sys.stdout.write(_warning_json(message) + "\n")
+        sys.stdout.flush()
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+
+
 def _probe(data, state_root: Path) -> None:
     """Sonde opt-in du harnais (`battle_state.probe`, GH#170). Ne leve jamais, ne change aucune decision."""
     try:
@@ -2180,7 +2208,10 @@ def main() -> int:
                 code, message = second
 
         if code == 2 and os.environ.get("LEGION_GUARD_OFF") == "1":
-            _emit(f"[guard bypass] {message}")
+            _emit_warning(f"[guard bypass] {message}")
+            return 0
+        if code == 0:
+            _emit_warning(message)  # avertissement non bloquant : stderr invisible en exit 0
             return 0
         _emit(message)
         return code
@@ -2328,6 +2359,28 @@ def _t_guard_unreadable_active(bs) -> None:
         assert _decide(_ev("Edit", "claude", "src/x.cs"), root)[0] == 0
 
 
+def _t_guard_incomplete_json() -> None:
+    """Installation incomplete (scripts/ absent), vrai sous-processus : un objet JSON stdout, stderr vide."""
+    import shutil
+    import subprocess
+    with tempfile.TemporaryDirectory() as d:
+        hooks = Path(d) / "hooks"
+        hooks.mkdir()
+        shutil.copy(str(Path(__file__).resolve()), str(hooks / "guard.py"))
+        work = Path(d) / "work"
+        work.mkdir()
+        env = {k: v for k, v in os.environ.items() if k != "LEGION_GUARD_OFF"}
+        proc = subprocess.run([sys.executable, str(hooks / "guard.py")], input=json.dumps(_ev("Edit", "claude", "src/x.cs")),
+                              capture_output=True, text=True, cwd=str(work), env=env, timeout=60)
+        assert proc.returncode == 0 and proc.stderr == "", (proc.returncode, proc.stderr)
+        obj = json.loads(proc.stdout)
+        msg = obj["systemMessage"]
+        assert "/freeze non applique" in msg and proc.stdout.count("\n") == 1, proc.stdout
+        assert obj["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": msg}, obj
+    sur = "a" + chr(0xDCFF) + chr(0xE9)
+    assert json.loads(_warning_json(sur))["systemMessage"] == sur
+
+
 def _t_guard_safety_net() -> None:
     """Exception imprevue dans la decision -> exit 2 avec message, jamais exit 1."""
     global _decide
@@ -2362,6 +2415,9 @@ def _run_main(stdin, stderr=None, **patches):
     saved = {k: g[k] for k in patches}
     real_stdin, real_stderr, real_argv = sys.stdin, sys.stderr, sys.argv
     err = stderr if stderr is not None else io.StringIO()
+    real_stdout, out = sys.stdout, io.StringIO()
+    err.stdout = out   # sortie JSON des avertissements non bloquants (exit 0)
+    sys.stdout = out
     sys.argv = [real_argv[0]]
     sys.stdin = io.StringIO(stdin) if isinstance(stdin, str) else stdin
     sys.stderr = err
@@ -2370,7 +2426,7 @@ def _run_main(stdin, stderr=None, **patches):
         return main(), err
     finally:
         g.update(saved)
-        sys.stdin, sys.stderr, sys.argv = real_stdin, real_stderr, real_argv
+        sys.stdin, sys.stderr, sys.argv, sys.stdout = real_stdin, real_stderr, real_argv, real_stdout
 
 
 def _t_guard_stdin_blank() -> None:
@@ -2916,7 +2972,8 @@ def _t_shell_routing(bs) -> None:
             assert code == 2 and "ne peut pas ecrire par shell" in err.getvalue(), (code, err.getvalue())
             os.environ["LEGION_GUARD_OFF"] = "1"
             code, err = _run_main(payload)
-            assert code == 0 and "[guard bypass]" in err.getvalue(), (code, err.getvalue())
+            assert code == 0 and err.getvalue() == "", (code, err.getvalue())
+            assert "[guard bypass]" in json.loads(err.stdout.getvalue())["systemMessage"], err.stdout.getvalue()
             code, _ = _run_main("{oops")   # payload illisible : pas de bypass
             assert code == 2
         finally:
@@ -2956,15 +3013,30 @@ def _with_wt(bs, name: str, body) -> None:
         body(main, wt, wt_out)
 
 
-def _run_hook(payload: dict, cwd: Path, **env_extra) -> tuple[int, str]:
-    """Lance `guard.py` en sous-processus avec `cwd` (l'appel reel du hook) : (code, stderr)."""
+def _run_hook_full(payload: dict, cwd: Path, **env_extra):
+    """Lance `guard.py` en sous-processus avec `cwd` (l'appel reel du hook) : le CompletedProcess."""
     import subprocess
     env = {k: v for k, v in os.environ.items()
            if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "LEGION_GUARD_OFF")}
     env.update(env_extra)
     proc = subprocess.run([sys.executable, str(Path(__file__).resolve())], input=json.dumps(payload),
                           capture_output=True, text=True, cwd=str(cwd), env=env, timeout=60)
+    return proc
+
+
+def _run_hook(payload: dict, cwd: Path, **env_extra) -> tuple[int, str]:
+    """Comme `_run_hook_full`, mais ne retourne que (code, stderr)."""
+    proc = _run_hook_full(payload, cwd, **env_extra)
     return proc.returncode, proc.stderr
+
+
+def _assert_bypass(proc) -> None:
+    """Bypass deliere (exit 0) : un seul objet JSON stdout, stderr vide."""
+    assert proc.returncode == 0 and proc.stderr == "", (proc.returncode, proc.stderr)
+    obj = json.loads(proc.stdout)
+    msg = obj["systemMessage"]
+    assert "[guard bypass]" in msg and proc.stdout.count("\n") == 1, proc.stdout
+    assert obj["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": msg}, obj
 
 
 def _t_guard_wt_subprocess(bs) -> None:
@@ -2981,8 +3053,8 @@ def _t_guard_wt_subprocess(bs) -> None:
         slice_report = str(main / ".legion" / "battles" / "B" / "build-report-slice-1.md")   # G9
         code, err = _run_hook(_ev("Write", "legion:builder", slice_report, content="## slice-1"), wt)
         assert code == 0, (code, err)
-        code, err = _run_hook(_ev("Edit", "claude", str(wt / "docs" / "x.md")), wt, LEGION_GUARD_OFF="1")
-        assert code == 0 and "[guard bypass]" in err, (code, err)                            # G13
+        _assert_bypass(_run_hook_full(_ev("Edit", "claude", str(wt / "docs" / "x.md")), wt,
+                                      LEGION_GUARD_OFF="1"))                                  # G13
     _with_wt(bs, "_t_guard_wt_subprocess", body)
 
 
@@ -2993,7 +3065,7 @@ def _run_sibling(hook: str, payload: dict, cwd: Path) -> tuple[int, str]:
            if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "LEGION_GUARD_OFF")}
     proc = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / hook)], input=json.dumps(payload),
                           capture_output=True, text=True, cwd=str(cwd), env=env, timeout=60)
-    return proc.returncode, proc.stderr
+    return proc.returncode, proc.stdout + proc.stderr   # careful : JSON stdout ; usage_track : stderr
 
 
 def _t_hooks_from_subdir(bs) -> None:
@@ -3190,8 +3262,8 @@ def _t_guard_wt_main_protected(bs) -> None:
         _wt_battle_json(main, wt)
         code, err = _run_hook(_ev("Edit", "claude", str(main / "src" / "x")), wt)
         assert code == 2 and "protege" in err, (code, err)
-        code, err = _run_hook(_ev("Edit", "claude", str(main / "src" / "x")), wt, LEGION_GUARD_OFF="1")
-        assert code == 0 and "[guard bypass]" in err, (code, err)
+        _assert_bypass(_run_hook_full(_ev("Edit", "claude", str(main / "src" / "x")), wt,
+                                      LEGION_GUARD_OFF="1"))
     _with_wt(bs, "_t_guard_wt_main_protected", body)
 
 
@@ -3323,8 +3395,7 @@ def _t_guard_target_roots_s4(bs) -> None:
         nb = {"tool_name": "NotebookEdit", "agent_type": "claude",
               "tool_input": {"notebook_path": str(main / "docs" / "n.ipynb"), "new_source": "x"}}
         assert _run_hook(nb, nested)[0] == 2                                  # NotebookEdit idem
-        code, err = _run_hook(ed(docs), nested, LEGION_GUARD_OFF="1")        # bypass delibere intact
-        assert code == 0 and "[guard bypass]" in err, (code, err)
+        _assert_bypass(_run_hook_full(ed(docs), nested, LEGION_GUARD_OFF="1"))  # bypass delibere intact
         with tempfile.TemporaryDirectory() as out:                            # cwd hors de tout depot
             out = Path(os.path.realpath(out))
             assert _run_hook(ed(docs), out)[0] == 2
@@ -3687,6 +3758,7 @@ def _self_test() -> int:
     _t_guard_invalid_confinement(battle_state)
     _t_guard_unreadable_active(battle_state)
     _t_guard_safety_net()
+    _t_guard_incomplete_json()
     _t_guard_stdin_blank()
     _t_guard_stdin_invalid_json()
     _t_guard_stdin_huge_int()

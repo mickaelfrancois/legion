@@ -6,8 +6,9 @@ main checkout up to date. Also usable for an **aborted** battle that has a `work
 
 **Allowed arguments** — nothing else: an optional `<battle-id>`. Never paste `$ARGUMENTS` into a
 shell command: read the value, check it against `^[A-Za-z0-9][A-Za-z0-9-]*$`, refuse anything
-else (an option, an extra word), then pass it quoted. Without `<battle-id>`, use the active
-battle; if none is active (the pointer is cleared once a battle is closed), ask for the id.
+else (an option, an extra word), then pass it quoted. Without `<battle-id>`, ask for the id
+(never rely on the `.legion/active-battle` pointer: it may belong to another session, see
+§I). Always pass `--battle <battle-id>` to every script call below.
 
 **Run from the main checkout.** `close` removes the worktree: it refuses when the session is
 inside it (`not_inside`). The session normally never entered it. Recovery only: if
@@ -30,8 +31,10 @@ tool is absent: ask the user to relaunch `claude` from the main repo (`state_roo
 2. **Fetch**: `git fetch --no-tags origin` (the scripts never use the network).
 3. **Check**: `python "<plugin-root>/scripts/battle_worktree.py" close-check --battle <id>`.
    It is read-only and prints `{ ok, checks:[{name, ok, detail}], modified, untracked }`. The
-   controls are `pr_merged`, `contained` (the branch is an ancestor of `origin/<default>`, or the
-   PR is merged and `delivery.head_oid` equals the local tip), `worktree_clean` and `not_inside`.
+   controls are `pr_merged`, `branch_safe` (the branch to delete is not the default branch and
+   has a valid name), `contained` (the branch is an ancestor of `origin/<default>`, or the
+   PR is merged and `delivery.head_oid` equals the local tip), `worktree_head_reachable` (the
+   worktree's HEAD stays reachable once the worktree is removed), `worktree_clean` and `not_inside`.
    A failed control: relay its `detail` (and the `modified` / `untracked` lists) and **stop**.
    Never remove, commit or stash anything for the user.
 4. **Retrospective.** If `phases.reflect` is not `done`, run `/legion:retro` for this battle
@@ -58,8 +61,8 @@ proof with a proof that no commit is lost. Same steps, with these differences:
 - Skip step 1 (no PR proof) and step 4 (the retrospective is optional after an abort).
 - Step 2 becomes `git fetch --prune --no-tags origin`. The `--prune` is part of the proof: without
   it a deleted remote branch leaves a stale `origin/<branch>` that would pass for a saved commit.
-- Step 3 controls are `branch_safe`, `unpushed`, `worktree_on_branch`, `worktree_clean` and
-  `not_inside` (no `pr_merged`, no `contained`). `unpushed` is ok when the branch is gone, when its
+- Step 3 controls are `branch_safe`, `unpushed`, `worktree_on_branch`, `worktree_head_reachable`,
+  `worktree_clean` and `not_inside` (no `pr_merged`, no `contained`). `unpushed` is ok when the branch is gone, when its
   tip equals `worktree.base` (and `base` is still reachable from another ref), or when its tip is
   contained in a `refs/remotes/origin/**` ref. `worktree_on_branch` fails on a detached or
   wrong-branch worktree (its commits would vanish with it).

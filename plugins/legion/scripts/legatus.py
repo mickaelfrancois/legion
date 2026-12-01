@@ -18,13 +18,15 @@ quand il diffère de 5021).
 Sortie : un objet JSON sur stdout
     { ok, state, url, project, built, wsl, opener, listening, pid, ready,
       browser_opened, log, command, message }
-`state` : started | already_running | not_found | no_dotnet | failed | dry_run.
+`state` : started | already_running | port_busy | not_found | no_dotnet | failed | dry_run.
 Exit : 0 si ok, 2 si refusé/échec (no_dotnet, not_found, failed), 1 si usage invalide.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import os
 import shutil
 import socket
@@ -40,6 +42,8 @@ DEFAULT_TIMEOUT = 90.0
 CSPROJ_GLOB = "*/ui/legatus/src/presentation/IA.Legatus.csproj"
 DLL_REL = Path("bin") / "Debug" / "net10.0" / "IA.Legatus.dll"
 PROBE_HOSTS = ("127.0.0.1", "::1")
+# Marqueur d'identité : le `<title>` de la page d'accueil (FleetPage) et le CSS `IA.Legatus.*`.
+IDENT_MARK = "legatus"
 
 
 # --------------------------------------------------------------------------- cœur pur
@@ -78,7 +82,8 @@ def _command(proj_dir: str, port: int) -> list[str]:
 
 
 def _plan(*, dotnet: str | None, project: tuple[str, bool] | None, listening: bool,
-          dry_run: bool, wsl: bool, opener: list[str] | None, url: str) -> dict:
+          dry_run: bool, wsl: bool, opener: list[str] | None, url: str,
+          is_legatus: bool = True) -> dict:
     """Décide l'état avant tout effet de bord. `action` : stop | open | launch."""
     diag = {"url": url, "wsl": wsl, "opener": opener[0] if opener else "webbrowser",
             "listening": listening, "project": project[0] if project else None,
@@ -94,6 +99,10 @@ def _plan(*, dotnet: str | None, project: tuple[str, bool] | None, listening: bo
     if dry_run:
         return {**diag, "ok": True, "state": "dry_run", "action": "stop",
                 "message": "Dry run: nothing launched."}
+    if listening and not is_legatus:
+        return {**diag, "ok": False, "state": "port_busy", "action": "stop",
+                "message": (f"Port busy: something listens on {url} but its HTTP answer "
+                            "does not look like Legatus. Free the port or pass --port.")}
     if listening:
         return {**diag, "ok": True, "state": "already_running", "action": "open",
                 "message": f"Legatus is already running - reopened {url}"}
@@ -127,9 +136,17 @@ def _marketplaces_root() -> Path:
     return Path.home() / ".claude" / "plugins" / "marketplaces"
 
 
+def _is_legion_clone(clone: Path) -> bool:
+    """Le clone marketplace est bien celui de legion (et pas un autre qui embarquerait un
+    `ui/legatus/`) : le manifeste du plugin legion y est présent."""
+    return (clone / "plugins" / "legion" / ".claude-plugin" / "plugin.json").is_file()
+
+
 def _find_projects(root: Path) -> list[str]:
     try:
-        return sorted(str(p) for p in Path(root).glob(CSPROJ_GLOB))
+        found = sorted(Path(root).glob(CSPROJ_GLOB))
+        return [str(p) for p in found
+                if _is_legion_clone(p.parents[len(Path(CSPROJ_GLOB).parts) - 2])]
     except OSError:
         return []
 
@@ -149,6 +166,24 @@ def _port_listening(port: int, hosts=PROBE_HOSTS, timeout: float = 0.3) -> bool:
                     return True
         except OSError:
             continue
+    return False
+
+
+def _looks_like_legatus(port: int, timeout: float = 2.0) -> bool:
+    """`GET /` sur la boucle locale : la réponse HTTP porte-t-elle la marque Legatus ?
+    Aucun réseau externe. Échec/absence de réponse HTTP = non (le port est occupé par autre
+    chose, ou Legatus ne répond pas encore)."""
+    for host in ("127.0.0.1", "::1"):
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            try:
+                conn.request("GET", "/")
+                body = conn.getresponse().read(262144)
+            finally:
+                conn.close()
+        except (OSError, http.client.HTTPException):
+            continue
+        return IDENT_MARK in body.decode("utf-8", "replace").lower()
     return False
 
 
@@ -192,7 +227,7 @@ def _open_browser(argv: list[str] | None, url: str) -> bool:
 
 def run(args: dict, *, which=shutil.which, probe=_port_listening, root: Path | None = None,
         proc_version: str | None = None, launch=_launch, opener_fn=_open_browser,
-        clock=time.monotonic, sleep=time.sleep) -> tuple[dict, int]:
+        clock=time.monotonic, sleep=time.sleep, identify=_looks_like_legatus) -> tuple[dict, int]:
     port = args["port"]
     url = f"http://localhost:{port}"
     wsl = _is_wsl(proc_version if proc_version is not None else _read_proc_version())
@@ -204,8 +239,10 @@ def run(args: dict, *, which=shutil.which, probe=_port_listening, root: Path | N
     else:
         project = _pick_project(_find_projects(root or _marketplaces_root()), _is_built)
     listening = probe(port) if dotnet and project else False
+    is_legatus = identify(port) if listening and not args["dry_run"] else True
     plan = _plan(dotnet=dotnet, project=project, listening=listening,
-                 dry_run=args["dry_run"], wsl=wsl, opener=opener, url=url)
+                 dry_run=args["dry_run"], wsl=wsl, opener=opener, url=url,
+                 is_legatus=is_legatus)
     action = plan.pop("action")
     proj_dir = str(Path(project[0]).parent) if project else None
     cmd = _command(proj_dir, port) if project else None
@@ -249,9 +286,13 @@ def _parse(argv: list[str]) -> dict | None:
                 i += 2
             elif t == "--timeout":
                 a["timeout"] = float(argv[i + 1])
+                if not math.isfinite(a["timeout"]) or a["timeout"] <= 0:
+                    return None
                 i += 2
             elif t == "--port":
                 a["port"] = int(argv[i + 1])
+                if not 1 <= a["port"] <= 65535:
+                    return None
                 i += 2
             else:
                 return None
@@ -285,7 +326,11 @@ def _self_test() -> int:
         except Exception as exc:  # noqa: BLE001
             failures.append(f"{name}: {exc!r}")
 
-    def mk_tree(root: Path, name: str, built: bool) -> str:
+    def mk_tree(root: Path, name: str, built: bool, legion: bool = True) -> str:
+        if legion:
+            m = root / name / "plugins" / "legion" / ".claude-plugin"
+            m.mkdir(parents=True)
+            (m / "plugin.json").write_text("{}", encoding="utf-8")
         d = root / name / "ui" / "legatus" / "src" / "presentation"
         d.mkdir(parents=True)
         csproj = d / "IA.Legatus.csproj"
@@ -380,8 +425,67 @@ def _self_test() -> int:
             out, code = run({"project": None, "dry_run": False, "timeout": 1, "port": 5021},
                             which=lambda n: "/x/dotnet", probe=lambda p: True,
                             root=Path(t), proc_version="Linux", launch=boom,
-                            opener_fn=lambda o, u: opened.append(u) or True)
+                            opener_fn=lambda o, u: opened.append(u) or True,
+                            identify=lambda p: True)
             assert out["state"] == "already_running" and code == 0 and opened, out
+
+    def t_port_busy():
+        with tempfile.TemporaryDirectory() as t:
+            mk_tree(Path(t), "a", True)
+
+            def boom(*a, **k):
+                raise AssertionError("must not launch/open")
+            out, code = run({"project": None, "dry_run": False, "timeout": 1, "port": 5021},
+                            which=lambda n: "/x/dotnet", probe=lambda p: True,
+                            root=Path(t), proc_version="Linux", launch=boom,
+                            opener_fn=boom, identify=lambda p: False)
+            assert out["state"] == "port_busy" and out["ok"] is False and code == 2, out
+
+    def t_looks_like_legatus():
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        pages = {"v": b"<html><title>Legatus</title></html>"}
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(pages["v"])
+
+            def log_message(self, *a):
+                pass
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            assert _looks_like_legatus(port) is True
+            pages["v"] = b"<html>autre service</html>"
+            assert _looks_like_legatus(port) is False
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert _looks_like_legatus(port) is False   # plus rien n'ecoute
+
+    def t_parse_bounds():
+        assert _parse(["--port", "5099"])["port"] == 5099
+        assert _parse(["--port", "1"])["port"] == 1 and _parse(["--port", "65535"])["port"] == 65535
+        for bad in (["--port", "0"], ["--port", "-1"], ["--port", "70000"],
+                    ["--port", "65536"], ["--port", "x"],
+                    ["--timeout", "nan"], ["--timeout", "inf"], ["--timeout", "-inf"],
+                    ["--timeout", "-3"], ["--timeout", "0"]):
+            assert _parse(bad) is None, bad
+        assert _parse(["--timeout", "2.5"])["timeout"] == 2.5
+
+    def t_other_clone_ignored():
+        with tempfile.TemporaryDirectory() as t:
+            mk_tree(Path(t), "a-autre", True, legion=False)   # trié avant, mais pas legion
+            mine = mk_tree(Path(t), "z-legion", False)
+            assert _find_projects(Path(t)) == [mine], _find_projects(Path(t))
+            assert _pick_project(_find_projects(Path(t)), _is_built) == (mine, False)
+        with tempfile.TemporaryDirectory() as t:
+            mk_tree(Path(t), "seul", True, legion=False)
+            assert _find_projects(Path(t)) == []
 
     class FakeProc:
         def __init__(self, rc):
@@ -468,6 +572,10 @@ def _self_test() -> int:
                      ("t_no_dotnet", t_no_dotnet),
                      ("t_dry_run_output", t_dry_run_output),
                      ("t_already_running", t_already_running),
+                     ("t_port_busy", t_port_busy),
+                     ("t_looks_like_legatus", t_looks_like_legatus),
+                     ("t_parse_bounds", t_parse_bounds),
+                     ("t_other_clone_ignored", t_other_clone_ignored),
                      ("t_failed_early_exit", t_failed_early_exit),
                      ("t_command_default_port", t_command_default_port),
                      ("t_command_custom_port", t_command_custom_port),

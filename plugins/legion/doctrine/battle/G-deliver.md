@@ -13,11 +13,11 @@ Once the PR is open, hand back: the human reviews it. New review comments are ha
 by `/legion:battle address` (§H, repeatable); when the PR is stabilized,
 `/legion:retro` closes the battle.
 
-**Worktree mode** (`battle.json` has a `worktree` block, `<worktree>` = `worktree.path`): the
+**Worktree mode** (`battle.json` has a `worktree` block, `<worktree>` = `worktree.path`; general rules: « Worktree mode » section of `checks.md`): the
 session stays in the main checkout, so every git command of this section targets the worktree:
 `git -C "<worktree>" add`, `git -C "<worktree>" commit`, `git -C "<worktree>" push`,
 `git -C "<worktree>" diff` / `status` / `rebase`, and
-`base_freshness.py --repo "<worktree>"`. The PR is opened with `gh pr create --head <worktree.branch>`.
+`base_freshness.py --repo "<worktree>"`. The PR is opened with `gh pr create --head <worktree.branch>` (voir l'étape 5).
 The branch of the main checkout never moves. `git fetch origin` can run from either checkout; with concurrent battles use `git fetch --no-tags origin` (a tag fetched during a gate is a `[git-state]` fault).
 
 0. **Pre-branch safety nets.** Before branching, two checks:
@@ -228,6 +228,7 @@ The branch of the main checkout never moves. `git fetch origin` can run from eit
    ```bash
    git push -u origin <me>/<token>   # worktree mode: git -C "<worktree>" push -u origin <worktree.branch>
    gh pr create --title "<summary>" --body-file "<state>/.legion/battles/<id>/pr-body.md" --fill-first --base <default-branch>
+   # worktree mode: add --head <worktree.branch> (the main checkout stays on its own branch)
    ```
    For the `spike` profile, add `--draft`: the PR opens as a draft.
    Use the repo's default branch as `--base` (read it once, e.g.
