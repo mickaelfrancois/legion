@@ -6,6 +6,8 @@ public sealed class UsageRecord
 {
     public string? Scope { get; set; }       // "main" | "subagent" (free string — read defensively)
     public string? AgentType { get; set; }   // agent_type, present for subagent contributions
-    public List<string> Skills { get; set; } = [];
-    public TokenUsage Tokens { get; set; } = new();
+    private List<string> _skills = [];
+    private TokenUsage _tokens = new();
+    public List<string> Skills { get => _skills; set => _skills = value ?? []; }     // "skills": null tolerated
+    public TokenUsage Tokens { get => _tokens; set => _tokens = value ?? new(); }    // "tokens": null tolerated
 }

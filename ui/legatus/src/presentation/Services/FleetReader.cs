@@ -21,7 +21,7 @@ public sealed class FleetReader
         {
             files = Directory.GetFiles(directory, "*.json");
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return new Fleet();
         }
@@ -47,14 +47,14 @@ public sealed class FleetReader
     {
         try
         {
-            await using var stream = File.OpenRead(path);
+            await using var stream = SharedFile.OpenRead(path);
             return await JsonSerializer.DeserializeAsync<FleetEntry>(stream, LegionJson.Options, ct);
         }
         catch (JsonException)   // partial/corrupt content during a shard rewrite
         {
             return null;
         }
-        catch (IOException)     // shard locked while its session writes
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)     // shard locked/unreadable
         {
             return null;
         }

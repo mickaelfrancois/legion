@@ -9,8 +9,11 @@ public sealed class BattleDetail
     public string? Ticket { get; set; }
     public string? Title { get; set; }
     public string? Profile { get; set; }
-    public List<string> RequiredGates { get; set; } = [];
-    public Dictionary<string, PhaseState> Phases { get; set; } = [];
+    // An explicit JSON null (e.g. "phases": null) must not leave a null collection behind.
+    private List<string> _requiredGates = [];
+    private Dictionary<string, PhaseState> _phases = [];
+    public List<string> RequiredGates { get => _requiredGates; set => _requiredGates = value ?? []; }
+    public Dictionary<string, PhaseState> Phases { get => _phases; set => _phases = value ?? []; }
     public Guard? Guard { get; set; }
     public Delivery? Delivery { get; set; }
 
@@ -28,7 +31,8 @@ public sealed class PhaseState
     // ADDRESS phase only (doc §4): post-deliver, repeatable. No single verdict — a wave
     // counter and the PR review threads. Both stay default/empty for every other phase.
     public int Round { get; set; }
-    public List<FeedbackThread> Threads { get; set; } = [];
+    private List<FeedbackThread> _threads = [];
+    public List<FeedbackThread> Threads { get => _threads; set => _threads = value ?? []; }
 }
 
 // One PR review thread tracked by the ADDRESS phase (doc §4). Read defensively — the
@@ -44,8 +48,10 @@ public sealed class FeedbackThread
 
 public sealed class Guard
 {
-    public List<string> Allow { get; set; } = [];
-    public List<string> Deny { get; set; } = [];
+    private List<string> _allow = [];
+    private List<string> _deny = [];
+    public List<string> Allow { get => _allow; set => _allow = value ?? []; }
+    public List<string> Deny { get => _deny; set => _deny = value ?? []; }
     public bool Careful { get; set; }
 }
 

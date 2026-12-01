@@ -18,12 +18,12 @@ public sealed class RetexJournalReader
         if (!File.Exists(path))
             return [];
 
-        string[] lines;
+        IReadOnlyList<string> lines;
         try
         {
-            lines = await File.ReadAllLinesAsync(path, ct);
+            lines = await SharedFile.ReadAllLinesAsync(path, ct);
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return [];
         }

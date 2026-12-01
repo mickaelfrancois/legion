@@ -21,6 +21,12 @@
         <MudAlert Severity="Severity.Warning">Battle <code>@Id</code> introuvable dans l'index.</MudAlert>
         break;
 
+    case State.Ambiguous:
+        <MudAlert Severity="Severity.Warning">
+            Plusieurs battles portent l'id <code>@Id</code> (dépôts différents) : ouvrez-la depuis la liste.
+        </MudAlert>
+        break;
+
     case State.RepoMissing:
         <MudAlert Severity="Severity.Error">
             Repo introuvable : <code>@_entry?.RepoPath</code>. L'index pointe dans le vide
@@ -41,9 +47,9 @@
                 <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@profile</MudChip>
             }
             <StatusBadge Status="_entry.BattleStatus" />
-            @if (_entry.PrUrl is { Length: > 0 } prUrl)
+            @if (LinkPolicy.SafeHttpUrl(_entry.PrUrl) is { } prUrl)
             {
-                <MudLink Href="@prUrl" Target="_blank">Pull request</MudLink>
+                <MudLink Href="@prUrl" Target="_blank" rel="noopener noreferrer">Pull request</MudLink>
             }
         </div>
 
@@ -107,7 +113,7 @@
                     {
                         <div class="d-flex align-baseline gap-2 mb-1">
                             <MudText Typo="Typo.h6">@Format.Tokens(TotalTokens)</MudText>
-                            <MudText Typo="Typo.caption" Class="mud-text-secondary">tokens (in+out)</MudText>
+                            <MudText Typo="Typo.caption" Class="mud-text-secondary">tokens (total, cache inclus)</MudText>
                         </div>
                         <MudText Typo="Typo.caption" Class="mud-text-secondary d-block mb-3">
                             input @Format.TokensFull(_cost.Input) · output @Format.TokensFull(_cost.Output)
@@ -168,7 +174,10 @@
 @code {
     [Parameter] public string Id { get; set; } = "";
 
-    private enum State { Loading, NotInIndex, RepoMissing, Loaded }
+    // Identity is repo_path::id (two repos can share an id): the list passes repo_path here.
+    [SupplyParameterFromQuery(Name = "repo")] public string? Repo { get; set; }
+
+    private enum State { Loading, NotInIndex, Ambiguous, RepoMissing, Loaded }
 
     private State _state = State.Loading;
     private FleetEntry? _entry;
@@ -185,8 +194,9 @@
 
     // Cost from usage.jsonl when present (live), else the shard's snapshot projection.
     private TokenUsage _cost = new();
-    private long TotalTokens => _cost.Input + _cost.Output;
-    private bool HasCost => TotalTokens > 0 || _cost.CacheRead > 0 || _cost.CacheCreation > 0;
+    // tokens_total (doc §2) = input + output + cache_read + cache_creation, as in the fleet list.
+    private long TotalTokens => _cost.Input + _cost.Output + _cost.CacheRead + _cost.CacheCreation;
+    private bool HasCost => TotalTokens > 0;
 
     private List<string> AllSkills =>
         (_usage.Count > 0 ? _usage.SelectMany(u => u.Skills) : _entry?.Skills ?? Enumerable.Empty<string>())
@@ -199,7 +209,7 @@
     private List<Contributor> Contributors =>
         _usage
             .GroupBy(u => u.Scope == "subagent" ? (u.AgentType ?? "subagent") : "main")
-            .Select(g => new Contributor(g.Key, g.Sum(u => u.Tokens.Input + u.Tokens.Output)))
+            .Select(g => new Contributor(g.Key, g.Sum(u => u.Tokens.Input + u.Tokens.Output + u.Tokens.CacheRead + u.Tokens.CacheCreation)))
             .OrderByDescending(c => c.Tokens)
             .ToList();
 
@@ -230,7 +240,12 @@
     private async Task LoadAsync()
     {
         var fleet = await FleetReader.ReadAsync();
-        _entry = fleet.Battles.FirstOrDefault(s => s.Id == Id);
+        _entry = FindEntry(fleet.Battles, out var ambiguous);
+        if (ambiguous)
+        {
+            _state = State.Ambiguous;
+            return;
+        }
 
         if (_entry?.RepoPath is not { Length: > 0 } repoPath)
         {
@@ -263,6 +278,23 @@
         _state = State.Loaded;
     }
 
+    // Full key first (repo_path::id, as FleetReader dedups); without a usable repo, fall back
+    // on the id alone only when it is unique.
+    private FleetEntry? FindEntry(IReadOnlyList<FleetEntry> battles, out bool ambiguous)
+    {
+        ambiguous = false;
+        var sameId = battles.Where(s => s.Id == Id).ToList();
+        if (Repo is { Length: > 0 } repo)
+        {
+            var exact = sameId.FirstOrDefault(s => string.Equals(s.RepoPath, repo, StringComparison.OrdinalIgnoreCase));
+            if (exact is not null)
+                return exact;
+        }
+        if (sameId.Count > 1)
+            ambiguous = true;
+        return sameId.Count == 1 ? sameId[0] : null;
+    }
+
     // "Current" = the phase in progress or blocked; otherwise the last completed one;
     // otherwise the pipeline's first phase. Drives which Markdown is open on arrival.
     private Phase CurrentPhase()
@@ -282,7 +314,7 @@
     // ADDRESS threads (doc §4): an "active" resolution is an open question; anything else
     // (fixed / wontFix) counts as resolved.
     private static int OpenThreads(PhaseState s)
-        => s.Threads.Count(t => string.Equals(t.Resolution, "active", StringComparison.OrdinalIgnoreCase));
+        => s.Threads.Count(t => string.Equals(t?.Resolution, "active", StringComparison.OrdinalIgnoreCase));
 
     private static int ResolvedThreads(PhaseState s) => s.Threads.Count - OpenThreads(s);
 

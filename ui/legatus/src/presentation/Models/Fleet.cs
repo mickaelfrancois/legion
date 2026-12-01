@@ -25,7 +25,8 @@ public sealed class FleetEntry
     public string? PrUrl { get; set; }
     public long? TokensTotal { get; set; }      // tokens_total = input + output + cache_read + cache_creation; absent if nothing yet
     public TokenUsage? Tokens { get; set; }     // breakdown (cache tracked separately)
-    public List<string> Skills { get; set; } = []; // skills actually used (main + subagents)
+    private List<string> _skills = [];
+    public List<string> Skills { get => _skills; set => _skills = value ?? []; } // skills actually used (main + subagents); null-safe
     public DateTimeOffset? Updated { get; set; }
 }
 
