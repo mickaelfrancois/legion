@@ -50,6 +50,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fleet_paths  # noqa: E402 - regle unique LEGION_FLEET (stdlib seule)
 
 _REQUIRED = ("plugin", "observation", "suggestion")
+_OPTIONAL = ("ts", "battle", "repo", "title", "intent", "phase", "profile", "area",
+             "severity")
+
+
+def _well_typed(entry: dict) -> bool:
+    """Champs requis = chaines non vides ; champs optionnels = absents, None ou chaines."""
+    if any(not isinstance(entry.get(k), str) or not entry[k].strip() for k in _REQUIRED):
+        return False
+    return all(entry.get(k) is None or isinstance(entry.get(k), str) for k in _OPTIONAL)
 
 
 def _now_iso() -> str:
@@ -76,7 +85,7 @@ def _normalize(entry: dict, battle: str | None, repo: str | None) -> dict | None
     """Valide/complete une entree. Retourne None si un champ requis manque."""
     if not isinstance(entry, dict):
         return None
-    if any(not str(entry.get(k, "")).strip() for k in _REQUIRED):
+    if not _well_typed(entry):
         return None
     out = {
         "id": None,                                  # rempli ci-dessous
@@ -146,8 +155,9 @@ def _read_journal(journal: Path) -> list:
     return out
 
 
-def _split(records: list) -> tuple[list, set]:
-    """Separe les entrees RETEX des tombstones. Retourne (entrees, ids_resolus)."""
+def _split(records: list, skipped: list | None = None) -> tuple[list, set]:
+    """Separe les entrees RETEX des tombstones. Retourne (entrees, ids_resolus).
+    Une ligne mal typee (journal empoisonne) est ignoree et ajoutee a `skipped`."""
     entries, resolved = [], set()
     for r in records:
         if not isinstance(r, dict):
@@ -157,6 +167,10 @@ def _split(records: list) -> tuple[list, set]:
             if rid:
                 resolved.add(rid)
         else:
+            if not _well_typed(r):
+                if skipped is not None:
+                    skipped.append(r)
+                continue
             r = dict(r)
             r["id"] = _entry_id(r)
             entries.append(r)
@@ -226,8 +240,12 @@ def main() -> int:
 
     if cmd == "list":
         mode = "all" if "--all" in args else "resolved" if "--resolved" in args else "active"
-        entries, resolved = _split(_read_journal(journal))
+        bad: list = []
+        entries, resolved = _split(_read_journal(journal), bad)
         print(_to_markdown(entries, opt("--plugin"), resolved, mode))
+        if bad:
+            print(f"⚠️ {len(bad)} ligne(s) du journal mal typée(s) ignorée(s) : {journal}",
+                  file=sys.stderr)
         return 0
 
     if cmd == "resolve":
@@ -381,6 +399,24 @@ def _self_test() -> int:
         e_all2, resolved2 = _split(_read_journal(j3))
         assert resolved2 == set(ids_all)
         assert _to_markdown(e_all2, None, resolved2, "active") == "_(aucune entrée RETEX plugin)_"
+        # --- B20 : `plugin` non chaine refuse a l'append ; journal empoisonne : list robuste ---
+        j4 = Path(d) / "j4.jsonl"
+        ok = {"plugin": "legion", "observation": "bonne", "suggestion": "s"}
+        poisoned = {"plugin": ["legion"], "observation": "o", "suggestion": "s"}
+        for poison in (poisoned, dict(ok, observation=42), dict(ok, severity=["x"])):
+            assert _normalize(poison, None, None) is None, poison
+        assert append([poisoned, ok], j4, None, None) == (1, 1)
+        with open(j4, "a", encoding="utf-8") as f:   # ligne deja empoisonnee dans le journal
+            f.write(json.dumps(poisoned) + "\n")
+        bad4: list = []
+        e4, r4 = _split(_read_journal(j4), bad4)
+        assert len(e4) == 1 and len(bad4) == 1, (e4, bad4)
+        assert "bonne" in _to_markdown(e4, None, r4, "all")       # plus de TypeError
+        import subprocess
+        p = subprocess.run([sys.executable, str(Path(__file__).resolve()), "list", "--all",
+                            "--journal", str(j4)], capture_output=True, text=True,
+                           encoding="utf-8")
+        assert p.returncode == 0 and "bonne" in p.stdout and "mal typ" in p.stderr, p
     print("OK: plugin_retex self-test passed", file=sys.stderr)
     return 0
 

@@ -6,9 +6,13 @@ Declencheur : une commande Bash/PowerShell qui appelle `battle_state.py init <id
 `battle_state.py` au vrai parser (`_build_parser`) et ne lie que `init` / `activate`.
 `--repo` est respecte (sinon : depot principal du `cwd`).
 
-Preuve de succes : `tool_response.stdout` est un JSON `{"ok": true, "battle": id}`. A defaut
-de stdout exploitable, le pointeur `active-battle` doit valoir `id` et la battle etre vivante.
-Puis `bind_session(racine, cle principale, id)` ecrit `.legion/sessions/<cle>.json`.
+Appel reconnu : seulement une commande reelle `python|python3|py [...] battle_state.py <init|activate>`
+en tete de commande (apres `;`, `&&`, `|`, `(`...), jamais une simple mention (`echo run: ... >> NOTES.md`).
+
+Preuve de succes : `tool_response.stdout` est un JSON `{"ok": true, "battle": id, "previous_active": ...}`
+(la cle `previous_active` doit etre presente). Sans cette preuve, rien n'est lie (pas de repli sur
+le pointeur). `--repo` doit etre un dossier existant (`$`, `~` : non expanses, refus) portant `.legion/`
+ou `.git`. Puis `bind_session(racine, cle principale, id)` ecrit `.legion/sessions/<cle>.json`.
 
 Sonde opt-in (`LEGION_HOOK_PROBE=1` ou fichier `.legion/hook-probe`) : `probe()` note les NOMS
 de cles du payload (jamais de valeurs).
@@ -25,6 +29,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import sys
 import tempfile
@@ -42,6 +47,9 @@ except Exception as _exc:  # jamais planter a l'import : le hook se desactive, l
 SHELL_TOOLS = ("Bash", "PowerShell")
 BIND_COMMANDS = ("init", "activate")
 _PUNCT = set(";&|<>()")
+_PYTHON_RE = re.compile(r"python(\d+(\.\d+)*)?(\.exe)?|py(\.exe)?", re.IGNORECASE)
+_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_]\w*=.*")
+_CMD_KEYWORDS = ("then", "do", "else")
 
 
 def _words(command: str) -> list[str] | None:
@@ -55,6 +63,23 @@ def _words(command: str) -> list[str] | None:
         return None
 
 
+def _is_real_call(words: list[str], i: int) -> bool:
+    """`words[i]` (battle_state.py) est le script d'un vrai appel : precede d'un executable
+    python/py lui-meme en position de commande (debut, apres un operateur ou un mot-cle shell,
+    eventuels `VAR=val` devant). Une simple mention (argument d'`echo`...) est refusee."""
+    e = i - 1
+    if e < 0 or not _PYTHON_RE.fullmatch(os.path.basename(words[e].replace("\\", "/"))):
+        return False
+    while e - 1 >= 0 and _ENV_ASSIGN_RE.fullmatch(words[e - 1]):
+        e -= 1
+    if e == 0:
+        return True
+    prev = words[e - 1]
+    if prev in _CMD_KEYWORDS:
+        return True
+    return bool(set(prev) <= _PUNCT and not (set(prev) & set("<>")))
+
+
 def _battle_state_calls(command: str) -> list[list[str]]:
     """Pour chaque appel `battle_state.py` : mots qui le suivent jusqu'au prochain operateur shell."""
     words = _words(command)
@@ -63,7 +88,7 @@ def _battle_state_calls(command: str) -> list[list[str]]:
     calls: list[list[str]] = []
     i = 0
     while i < len(words):
-        if os.path.basename(words[i].replace("\\", "/")) == "battle_state.py":
+        if os.path.basename(words[i].replace("\\", "/")) == "battle_state.py" and _is_real_call(words, i):
             j = i + 1
             while j < len(words) and not (words[j] and set(words[j]) <= _PUNCT):
                 j += 1
@@ -120,7 +145,7 @@ def _proofs(data: dict, root_of: list[Path], ids: list[str]) -> list[bool]:
 
     Stdout avec JSON : seules les lignes portant `previous_active` (propre a init/activate) comptent ;
     la N-ieme ligne prouve le N-ieme appel (`ok: true` et `battle == id`). Nombres differents :
-    ambigu, rien n'est lie. Stdout sans JSON : pointeur == id vivant (repli).
+    ambigu, rien n'est lie. Stdout sans JSON exploitable : rien n'est lie (aucun repli sur le pointeur).
     """
     out = _stdout_of(data)
     results = _json_results(out) if out is not None else []
@@ -129,11 +154,21 @@ def _proofs(data: dict, root_of: list[Path], ids: list[str]) -> list[bool]:
         if len(lines) != len(ids):
             return [False] * len(ids)
         return [r.get("ok") is True and r.get("battle") == bid for r, bid in zip(lines, ids)]
-    proofs = []
-    for root, bid in zip(root_of, ids):
-        active = _bs.load_active_battle(root)
-        proofs.append(active is not None and active[0] == bid and _bs._is_live(active[1]))
-    return proofs
+    return [False] * len(ids)
+
+
+def _repo_root(repo, cwd: Path) -> Path | None:
+    """Racine d'etat visee par `--repo` : dossier existant portant `.legion/` ou `.git`.
+    Valeur contenant `$`, `~` ou une substitution (non expansees par shlex) : refusee, de meme
+    qu'un dossier inexistant ; jamais de creation de chemin litteral."""
+    if not isinstance(repo, str) or not repo.strip() or any(c in repo for c in "$~`\0"):
+        return None
+    path = Path(repo)
+    if not path.is_absolute():
+        path = cwd / path
+    if not path.is_dir() or not ((path / ".legion").is_dir() or (path / ".git").exists()):
+        return None
+    return path
 
 
 def _handle(data) -> None:
@@ -163,7 +198,10 @@ def _handle(data) -> None:
             if ns is None:
                 continue
             repo = getattr(ns, "repo", None)
-            roots.append(Path(repo) if repo else _bs.main_repo_root(cwd))
+            root = _repo_root(repo, cwd) if repo else _bs.main_repo_root(cwd)
+            if root is None:
+                continue  # --repo non verifiable : on ne lie pas (et on n'ecrit rien)
+            roots.append(root)
             ids.append(ns.id)
         # liaison finale = dernier appel reussi (une session = une battle)
         for root, bid, ok in zip(roots, ids, _proofs(data, roots, ids)):
@@ -193,7 +231,8 @@ def _self_test() -> int:
     if _IMPORT_ERROR is not None:
         print(f"FAIL: import battle_state : {_IMPORT_ERROR}", file=sys.stderr)
         return 1
-    tests = [_t_init, _t_activate_compound, _t_failure_proofs, _t_per_call, _t_chained, _t_repo, _t_subdir, _t_nothing, _t_probe, _t_hooks_json, _t_transcript]
+    tests = [_t_init, _t_activate_compound, _t_failure_proofs, _t_per_call, _t_chained, _t_repo, _t_subdir, _t_nothing, _t_probe, _t_hooks_json, _t_transcript,
+             _t_mention_not_call, _t_repo_unexpanded]
     for t in tests:
         t()
     print(f"OK: {len(tests)} tests session_bind")
@@ -281,7 +320,10 @@ def _t_failure_proofs() -> None:
         _handle(_payload(cmd, root))                                 # stdout absent, pointeur = B
         assert _binding(root, "sid-1") is None
         _handle(_payload(f'python battle_state.py activate B --repo "{root}"', root))  # pointeur = B
-        assert _binding(root, "sid-1") == "B"                        # repli sur le pointeur
+        assert _binding(root, "sid-1") is None                       # B25 : plus de repli sur le pointeur
+        _handle(_payload(f'python battle_state.py activate B --repo "{root}"', root,
+                         stdout=json.dumps({"ok": True, "battle": "B"})))  # sans previous_active
+        assert _binding(root, "sid-1") is None
 
 
 def _t_per_call() -> None:
@@ -371,6 +413,41 @@ def _t_probe() -> None:
         assert f.is_file()
         text = f.read_text(encoding="utf-8")
         assert "SECRET-SID-42" not in text and "session_id" in text, text
+
+
+def _t_mention_not_call() -> None:  # B25
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _mk(tmp)
+        _init(root, "A")
+        for cmd in (f'echo run: python battle_state.py activate A --repo "{root}" >> NOTES.md',
+                    f'echo "python battle_state.py activate A --repo {root}"',
+                    f'cat battle_state.py activate A --repo "{root}"',
+                    f'python x.py battle_state.py activate A --repo "{root}"'):
+            _handle(_payload(cmd, root, stdout=_ok("A")))
+            assert _binding(root, "sid-1") is None, cmd
+        assert _battle_state_calls(f'FOO=1 python3 battle_state.py activate A') == [["activate", "A"]]
+        assert _battle_state_calls('cd x && py -3 battle_state.py activate A') == []
+        _handle(_payload(f'ls && python3 /p/battle_state.py activate A --repo "{root}"', root,
+                         stdout=_ok("A")))
+        assert _binding(root, "sid-1") == "A"
+
+
+def _t_repo_unexpanded() -> None:  # B22
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _mk(tmp)
+        _init(root, "A")
+        work = Path(tmp) / "work"
+        work.mkdir()
+        for repo in ("$ROOT", "~/x", "${ROOT}/y", "`pwd`", str(Path(tmp) / "absent"), "nodir"):
+            _handle(_payload(f'python battle_state.py activate A --repo "{repo}"', work, stdout=_ok("A")))
+            assert not any(work.iterdir()), (repo, list(work.iterdir()))
+            assert _binding(root, "sid-1") is None, repo
+        plain = Path(tmp) / "plain"          # dossier existant sans .legion/ ni .git
+        plain.mkdir()
+        _handle(_payload(f'python battle_state.py activate A --repo "{plain}"', work, stdout=_ok("A")))
+        assert not (plain / ".legion").exists()
+        _handle(_payload(f'python battle_state.py activate A --repo "{root}"', work, stdout=_ok("A")))
+        assert _binding(root, "sid-1") == "A"
 
 
 def _t_hooks_json() -> None:
