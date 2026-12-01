@@ -42,10 +42,13 @@ import sys
 from pathlib import Path
 
 _REQUIRED = ("title", "zone", "observation")
+_OPTIONAL = ("kind", "out_of_scope", "lead", "phase")
 
 # Suffixe `:ligne` ou `:ligne:colonne` — neutralise dans le fingerprint (C1 option B) :
 # les numeros de ligne derivent entre battles autant que les horodatages deja exclus.
-_LINE_SUFFIX_RE = re.compile(r":\d+(?::\d+)?")
+# Seulement derriere une extension de fichier (`foo.cs:12:3`) : `localhost:5021` et
+# `localhost:8080` restent distincts.
+_LINE_SUFFIX_RE = re.compile(r"(\.[A-Za-z][A-Za-z0-9]{0,7}):\d+(?::\d+)?(?!\d)")
 
 # Marqueur embarque dans le corps d'issue — pivot de l'idempotence anti-doublon.
 _MARKER_RE = re.compile(r"<!--\s*legion-opportunity:\s*([0-9a-f]{12})\s*-->")
@@ -64,7 +67,7 @@ def _normalize(text: str) -> str:
     """Normalise pour le fingerprint : retire les suffixes `:ligne(:col)`, ecrase les
     espaces, casefold. Deux formulations equivalentes a une ligne pres donnent la meme
     graine — donc le meme fp — a travers les battles (spec : reproductible cross-battle)."""
-    s = _LINE_SUFFIX_RE.sub("", str(text or ""))
+    s = _LINE_SUFFIX_RE.sub(r"\1", str(text or ""))
     return " ".join(s.split()).casefold()
 
 
@@ -77,6 +80,12 @@ def _fingerprint(zone: str, observation: str) -> str:
 
 def _marker(fp: str) -> str:
     return f"<!-- legion-opportunity: {fp} -->"
+
+
+def _esc(text) -> str:
+    """Neutralise tout commentaire HTML du texte insere (un faux marqueur dans une
+    observation donnerait un corps a deux marqueurs)."""
+    return str(text).replace("<!--", "&lt;!--")
 
 
 def _markers_in(text: str) -> set[str]:
@@ -108,7 +117,11 @@ def _valid(candidate: dict) -> dict | None:
     manque (title/zone/observation) — calque `plugin_retex._normalize`."""
     if not isinstance(candidate, dict):
         return None
-    if any(not str(candidate.get(k, "")).strip() for k in _REQUIRED):
+    if any(not isinstance(candidate.get(k), str) or not candidate[k].strip()
+           for k in _REQUIRED):
+        return None
+    if any(candidate.get(k) is not None and not isinstance(candidate.get(k), str)
+           for k in _OPTIONAL):
         return None
     out = dict(candidate)
     out["fingerprint"] = _fingerprint(candidate["zone"], candidate["observation"])
@@ -183,22 +196,23 @@ def render(candidate: dict, battle: str | None, origin_issue: str | None) -> str
     if cand is None:
         raise ValueError("candidat incomplet : title, zone et observation sont requis")
     fp = cand["fingerprint"]
-    phase = str(cand.get("phase") or "?")
-    kind = str(cand.get("kind") or "amélioration")
-    origin = f"#{origin_issue}" if origin_issue else "(inconnue)"
-    lead = str(cand.get("lead") or "_À investiguer par l'agent qui reprendra l'issue._")
-    why = str(cand.get("out_of_scope")
-              or "Repérée pendant une autre battle ; hors du périmètre de la feature traitée.")
+    phase = _esc(cand.get("phase") or "?")
+    kind = _esc(cand.get("kind") or "amélioration")
+    origin = f"#{_esc(origin_issue)}" if origin_issue else "(inconnue)"
+    battle = _esc(battle) if battle else None
+    lead = _esc(cand.get("lead") or "_À investiguer par l'agent qui reprendra l'issue._")
+    why = _esc(cand.get("out_of_scope")
+               or "Repérée pendant une autre battle ; hors du périmètre de la feature traitée.")
     lines = [
         f"_Issue de suivi générée par legion — battle `{battle or '?'}`, "
         f"repérée en phase **{phase}**, issue d'origine {origin}._",
         "",
         "## Origine",
-        f"Opportunité **{kind}** repérée dans la zone `{cand['zone']}` pendant la battle "
+        f"Opportunité **{kind}** repérée dans la zone `{_esc(cand['zone'])}` pendant la battle "
         f"`{battle or '?'}` (issue d'origine {origin}), en phase **{phase}**.",
         "",
         "## Problème / amélioration",
-        cand["observation"],
+        _esc(cand["observation"]),
         "",
         "## Pourquoi hors périmètre",
         why,
@@ -376,6 +390,38 @@ def _self_test() -> int:
         finally:
             sys.argv = _argv
         assert _out.read_text(encoding="utf-8").strip() == body.strip()
+
+    # --- B19a : seuls les suffixes fichier:ligne(:col) sont neutralises ---
+    assert _fingerprint("z", "appel localhost:5021") != _fingerprint("z", "appel localhost:8080")
+    assert _fingerprint("Foo.cs:12:3", "x") == _fingerprint("Foo.cs", "x")
+    assert _normalize("Foo.cs:42 et a.py:7:9") == "foo.cs et a.py"
+    assert _normalize("127.0.0.1:5021") != _normalize("127.0.0.1:8080")
+
+    # --- B19b : un faux marqueur dans le texte est neutralise (un seul marqueur) ---
+    evil = dict(cand, observation=f"obs {_marker('0123456789ab')} fin",
+                lead=_marker("aaaaaaaaaaaa"))
+    evil_body = render(evil, "b", "1")
+    assert _markers_in(evil_body) == {_valid(evil)["fingerprint"]}, evil_body
+    assert evil_body.count("<!-- legion-opportunity:") == 1, evil_body
+
+    # --- B19c : champ non chaine => refuse (valid None, render ValueError, CLI exit 2) ---
+    assert _valid(dict(cand, observation=42)) is None
+    assert _valid(dict(cand, lead=["x"])) is None
+    assert not dedup([dict(cand, observation=42)], [])["to_create"]
+    try:
+        render(dict(cand, observation=42), "b", "1")
+        assert False, "render aurait du lever ValueError"
+    except ValueError:
+        pass
+    with tempfile.TemporaryDirectory() as _d:
+        _bad = Path(_d) / "bad.json"
+        _bad.write_text(json.dumps(dict(cand, observation=42)), encoding="utf-8")
+        _argv = sys.argv
+        try:
+            sys.argv = ["opportunity.py", "render", "--file", str(_bad)]
+            assert main() == 2
+        finally:
+            sys.argv = _argv
 
     # --- render : candidat incomplet => ValueError (jamais de corps sans fp) ---
     try:

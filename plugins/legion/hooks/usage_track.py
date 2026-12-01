@@ -184,8 +184,10 @@ def _append_usage(battle_dir: Path, entry: dict) -> None:
 
 
 def handle_subagent(data: dict, battle_dir: Path) -> None:
-    tpath = data.get("agent_transcript_path") or data.get("transcript_path")
-    if not tpath:
+    # Pas de repli sur `transcript_path` : ce serait le transcript PRINCIPAL, impute en
+    # entier comme `subagent` a chaque evenement. Sans transcript de sous-agent : rien.
+    tpath = data.get("agent_transcript_path")
+    if not tpath or not isinstance(tpath, str):
         return
     tokens, skills = _tally(_iter_records(tpath))
     if any(tokens.values()) or skills:
@@ -198,9 +200,13 @@ def handle_subagent(data: dict, battle_dir: Path) -> None:
         })
 
 
-def handle_stop(data: dict, battle_dir: Path) -> None:
+def handle_stop(data: dict, battle_dir: Path, cursor_dir: Path | None = None) -> None:
     """Attribue a la battle le DELTA de la session depuis le dernier Stop (curseur
-    baseline). Le 1er passage pose la baseline (totaux) sans attribuer de tokens, mais
+    baseline). Le curseur porte les totaux de TOUTE la session : il vit donc dans
+    `cursor_dir` (`.legion/usage-cursors/`, commun aux battles ; par defaut le dossier de la
+    battle), sinon une session alternant entre deux battles imputerait a chacune les jetons
+    de l'autre. Un curseur legacy du dossier de la battle est repris s'il n'y a pas encore
+    de curseur de session. Le 1er passage pose la baseline (totaux) sans attribuer de tokens, mais
     attribue les skills du tour en cours (cf. `_turn_skill_start`) dans une ligne `main`
     a tokens nuls. Un curseur dont `skills_count` depasse `len(skills)` (ancien curseur
     qui comptait des blobs) est traite comme un reset : rien attribue."""
@@ -210,8 +216,12 @@ def handle_stop(data: dict, battle_dir: Path) -> None:
     records = list(_iter_records(tpath))  # une seule lecture du transcript
     tokens, skills = _tally(records)
     keys = session_keys(data)
-    cursor_path = battle_dir / (f".usage-main-{keys[0]}.json" if keys else ".usage-main.json")
+    cname = f".usage-main-{keys[0]}.json" if keys else ".usage-main.json"
+    cdir = cursor_dir if cursor_dir is not None else battle_dir
+    cursor_path = cdir / cname
     cursor = _read_json(cursor_path)
+    if cursor is None and cdir != battle_dir:
+        cursor = _read_json(battle_dir / cname)  # migration du curseur par battle
 
     _atomic_write(cursor_path, {"tokens": tokens, "skills_count": len(skills)})
     if cursor is None:
@@ -242,6 +252,13 @@ def handle_stop(data: dict, battle_dir: Path) -> None:
         })
 
 
+def _cursor_dir(battle_dir: Path) -> Path | None:
+    """`.legion/usage-cursors/` pour une battle sous `.legion/battles/<id>`, sinon None."""
+    if battle_dir.parent.name == "battles":
+        return battle_dir.parent.parent / "usage-cursors"
+    return None
+
+
 def main() -> int:
     if "--self-test" in sys.argv:
         return _self_test()
@@ -265,7 +282,7 @@ def main() -> int:
         if event == "SubagentStop":
             handle_subagent(data, battle_dir)
         elif event == "Stop":
-            handle_stop(data, battle_dir)
+            handle_stop(data, battle_dir, _cursor_dir(battle_dir))
     except OSError:
         pass  # best-effort : ne jamais casser la session pour un suivi d'usage
     return 0
@@ -341,6 +358,54 @@ def _t_sessions() -> None:  # U-S1 a U-S4
         nokey.write_text(line(1), encoding="utf-8")
         handle_stop({"hook_event_name": "Stop", "transcript_path": str(nokey)}, a_dir)
         assert (a_dir / ".usage-main.json").exists()
+
+
+def _t_alternate_battles() -> None:  # B24 : curseur par session, pas par battle
+    def line(n):
+        return json.dumps({"type": "assistant", "message": {"usage": {
+            "input_tokens": n, "output_tokens": 0}, "content": []}}) + "\n"
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        dirs = {}
+        for bid in ("A", "B"):
+            dirs[bid] = root / ".legion" / "battles" / bid
+            dirs[bid].mkdir(parents=True)
+        tp = root / "t.jsonl"
+        cdir = _cursor_dir(dirs["A"])
+        assert cdir == root / ".legion" / "usage-cursors", cdir
+        for bid, total in (("A", 100), ("A", 300), ("B", 350), ("B", 1350), ("A", 1400)):
+            tp.write_text(line(total), encoding="utf-8")
+            handle_stop({"hook_event_name": "Stop", "session_id": "sidX",
+                         "transcript_path": str(tp)}, dirs[bid], cdir)
+
+        def mains(bid):
+            p = dirs[bid] / "usage.jsonl"
+            return [json.loads(x)["tokens"]["input"] for x in p.read_text(encoding="utf-8").splitlines()]
+        assert mains("A") == [200, 50], mains("A")
+        assert mains("B") == [50, 1000], mains("B")
+        # curseur legacy du dossier de la battle repris tant qu'il n'y a pas de curseur de session
+        (dirs["A"] / ".usage-main-sidY.json").write_text(json.dumps(
+            {"tokens": {"input": 1400, "output": 0, "cache_read": 0, "cache_creation": 0},
+             "skills_count": 0}), encoding="utf-8")
+        tp.write_text(line(1450), encoding="utf-8")
+        handle_stop({"hook_event_name": "Stop", "session_id": "sidY", "transcript_path": str(tp)},
+                    dirs["A"], cdir)
+        assert mains("A") == [200, 50, 50], mains("A")
+        assert (cdir / ".usage-main-sidY.json").exists()
+
+
+def _t_subagent_no_fallback() -> None:  # B27
+    with tempfile.TemporaryDirectory() as d:
+        bdir = Path(d) / "b"
+        bdir.mkdir()
+        tp = Path(d) / "main.jsonl"
+        tp.write_text(json.dumps({"type": "assistant", "message": {"usage": {
+            "input_tokens": 9}, "content": []}}) + "\n", encoding="utf-8")
+        handle_subagent({"hook_event_name": "SubagentStop", "transcript_path": str(tp)}, bdir)
+        assert not (bdir / "usage.jsonl").exists()   # rien impute sans agent_transcript_path
+        handle_subagent({"hook_event_name": "SubagentStop", "agent_transcript_path": str(tp)}, bdir)
+        assert (bdir / "usage.jsonl").exists()
 
 
 def _t_tally_types() -> None:  # T1 a T4
@@ -496,6 +561,8 @@ def _self_test() -> int:
         finally:
             _IMPORT_ERROR = saved
     _t_tally_types()
+    _t_alternate_battles()
+    _t_subagent_no_fallback()
     _t_first_stop()
     _t_sessions()
     _t_worktree()
