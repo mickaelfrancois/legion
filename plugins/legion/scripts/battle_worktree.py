@@ -1559,7 +1559,9 @@ def _t_cross_two_battles(tmp: str) -> None:
     def hook(name: str, payload: dict) -> tuple[int, str]:
         p = subprocess.run([sys.executable, str(hooks / name)], input=json.dumps(payload), capture_output=True,
                            text=True, cwd=fx.main, env=clean_env, timeout=60)
-        return p.returncode, p.stderr
+        # Les avertissements non bloquants (careful) sortent en JSON sur stdout (exit 0, cf. B32) ;
+        # les refus (exit 2) restent sur stderr : on rend les deux pour que les assertions voient le message.
+        return p.returncode, p.stderr + p.stdout
 
     def bsc(*args: str, ok: bool = True) -> dict:
         return cli("battle_state.py", *args, "--repo", fx.main, ok=ok)
