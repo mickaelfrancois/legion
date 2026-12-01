@@ -46,8 +46,12 @@ Regles :
   `/dev/null`, du dossier temporaire ou de `.legion/battles/<active>/*.log`. Route AVANT
   `_load_active_guard` : la session principale et le builder ne sont jamais filtres (leur shell
   n'est pas bloque par un bloc `guard` invalide). Repli d'import : gate et builder fermes (exit 2),
-  session principale silencieuse. Commande non analysable (quote non fermee) -> exit 2. Ne voit ni
-  `python -c`, ni `bash -c`, ni `eval` : la garantie est portee par `artifact_check.py tree-verify`.
+  session principale silencieuse. Commande non analysable (quote non fermee, heredoc au delimiteur
+  incertain ou non termine, `<<` dans `${...}`/`[...]`) -> exit 2. Nom de commande non litteral
+  (`$'rm'`, `$x`, glob) -> exit 2. `git` en liste blanche (lecture seule). Apres un `cd`, une cible
+  relative est refusee (cwd inconnu). Ne voit ni `python -c`, ni `bash -c`, ni `eval` : la garantie
+  est portee par `artifact_check.py tree-verify`.
+- **NotebookEdit** (S5) : traite comme Edit/Write, chemin `notebook_path`.
 - **Checkout principal protege (battle en worktree, GH#152, C8)** : quand la battle active porte
   un bloc `worktree` dont `path` existe, toute ecriture (Edit/Write/MultiEdit) qui tombe sous la
   racine d'etat (le checkout principal), hors de `worktree.path`, hors `.legion/**`, hors
@@ -114,7 +118,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-WRITE_TOOLS = ("Edit", "Write", "MultiEdit")
+WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 SHELL_TOOLS = ("Bash", "PowerShell")
 ALWAYS_ALLOW = (".legion/**", ".gitignore")  # etat de la battle + .gitignore (setup orchestrateur)
 
@@ -259,6 +263,11 @@ def _load_active_guard(repo_root: Path, data=None):
     return battle_id, allow, deny, True, False
 
 
+def _path_key(data: dict) -> str:
+    """Cle du chemin cible dans `tool_input` : `notebook_path` pour `NotebookEdit` (S5), sinon `file_path`."""
+    return "notebook_path" if data.get("tool_name") == "NotebookEdit" else "file_path"
+
+
 def _relative(repo_root: Path, file_path: str) -> str | None:
     """Chemin relatif posix au repo, ou None si hors repo / non calculable."""
     try:
@@ -269,8 +278,8 @@ def _relative(repo_root: Path, file_path: str) -> str | None:
     except (ValueError, OSError):
         return None
     rel = rel.replace("\\", "/")
-    if rel.startswith(".."):
-        return None  # hors du repo
+    if rel == ".." or rel.startswith("../"):
+        return None  # hors du repo (`..config/x` reste dedans, B29)
     return rel
 
 
@@ -446,28 +455,48 @@ def _invalid_guard_decision(
 # `bash -c "..."`, ni `eval`. La garantie est portee par `artifact_check.py tree-verify`.
 
 _FILE_CMDS = frozenset({"rm", "mv", "cp", "touch", "mkdir", "chmod", "truncate", "ln"})
-_GIT_BLOCKED = frozenset({
-    "add", "commit", "checkout", "switch", "reset", "restore", "am", "merge", "rebase",
-    "cherry-pick", "clean", "push", "rm", "mv", "update-index", "pull", "revert",
-    "update-ref", "replace", "filter-branch", "gc", "prune",
-    "commit-tree", "mktree", "notes", "maintenance",   # briques d'ecriture d'etat
+# `git` d'une gate : LISTE BLANCHE (fail-closed). Sous-commandes de pure lecture ; les formes
+# conditionnelles (`config`, `branch`, `tag`, `stash`, `worktree`, `apply`, `hash-object`, `remote`,
+# `reflog`, `symbolic-ref`, `notes`) sont jugees par `_git_hits` ; toute autre sous-commande
+# (`fetch`, `checkout-index`, `read-tree`, alias...) est bloquee.
+_GIT_READONLY = frozenset({
+    "log", "diff", "show", "status", "blame", "annotate", "grep", "rev-parse", "rev-list",
+    "ls-files", "ls-tree", "cat-file", "merge-base", "describe", "shortlog",
+    "name-rev", "for-each-ref", "show-ref", "diff-tree", "diff-index", "diff-files", "range-diff",
+    "whatchanged", "version", "help", "var", "check-ignore", "check-attr", "check-ref-format",
+    "count-objects", "verify-commit", "verify-tag", "cherry", "show-branch",
 })
+# `git -c <cle>=<valeur>` : seules des cles d'affichage passent (`core.pager`, `alias.*`,
+# `core.fsmonitor`, `diff.external`... executent une commande).
+_GIT_C_SAFE = re.compile(
+    r"color(\..*)?|core\.quotepath|core\.abbrev|safe\.directory|diff\.renames|diff\.renamelimit"
+    r"|log\.decorate|column\.ui", re.IGNORECASE)
 # `git config` : seules les formes de lecture passent (une gate ne pose pas core.fsmonitor & co).
 # `--show-origin` / `--show-scope` / `--name-only` sont de simples modificateurs : git 2.53 ecrit
 # avec `--show-scope <cle> <valeur>`. Ils ne rendent donc pas une commande « lecture » a eux seuls.
-_GIT_CONFIG_READ = ("--get", "--list", "-l")
+# Toute option hors de ces deux listes (ou abreviation : `--unse`) -> ecriture presumee.
 _GIT_CONFIG_SUBCMD_WRITE = frozenset({"set", "unset", "edit", "rename-section", "remove-section"})
-_GIT_CONFIG_WRITE = ("--unset", "--add", "--replace-all", "--edit", "-e", "--rename-section",
-                     "--remove-section", "--set")
-_GIT_BRANCH_WRITE = frozenset({"-f", "--force", "-d", "-D", "--delete", "-m", "-M", "--move",
-                               "-c", "-C", "--copy", "-u", "--set-upstream-to",
-                               "--unset-upstream", "--edit-description"})
-_GIT_TAG_WRITE = frozenset({"-f", "--force", "-d", "--delete", "-a", "-s", "-u", "-m", "-F"})
+_GIT_CONFIG_READ_OPTS = frozenset({"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list",
+                                   "-l", "--get-color", "--get-colorbool"})
+_GIT_CONFIG_MOD_OPTS = frozenset({"--show-origin", "--show-scope", "--name-only", "--local",
+                                  "--global", "--system", "--worktree", "--type", "--bool", "--int",
+                                  "--bool-or-int", "--path", "--expiry-date", "-z", "--null",
+                                  "--includes", "--no-includes", "--default", "--all", "--regexp",
+                                  "--url", "--show-names"})
+# `git branch` / `git tag` : options de listage (liste blanche) ; une option inconnue ou un
+# operande sans `--list` -> ecriture presumee (`git branch newb`, `git tag v9`).
+_GIT_LIST_VALUE_OPTS = frozenset({"--contains", "--no-contains", "--merged", "--no-merged",
+                                  "--points-at", "--format", "--sort"})
+_GIT_BRANCH_READ_OPTS = frozenset({"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv",
+                                   "--verbose", "--show-current", "-i", "--ignore-case", "-q",
+                                   "--quiet", "--no-color", "--no-column", "--no-abbrev",
+                                   "--omit-empty", "--color", "--column", "--abbrev"})
+_GIT_TAG_READ_OPTS = frozenset({"-l", "--list", "-i", "--ignore-case", "-v", "--verify",
+                                "--no-color", "--no-column", "--omit-empty", "--color", "--column"})
 _GIT_OPT_ARG = frozenset({
     "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path",
     "--super-prefix", "--config-env",
 })
-_GIT_WORKTREE_BLOCKED = frozenset({"add", "remove", "move", "prune", "repair"})
 _GIT_APPLY_READONLY = frozenset({"--check", "--stat", "--numstat", "--summary"})
 _DOTNET_BLOCKED = frozenset({"new", "add", "remove"})
 _PKG_MANAGERS = frozenset({"npm", "pnpm", "yarn"})
@@ -483,37 +512,59 @@ _PS_IO_FILE = re.compile(
 )
 # Prefixes de commande : le nom reel de la commande suit. Valeur = options qui prennent un argument.
 _PREFIXES = {
-    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-r", "-t", "-T", "-U", "-D"}),
+    "sudo": frozenset({"-u", "-g", "-h", "-p", "-C", "-r", "-t", "-T", "-U", "-D", "--user",
+                       "--group", "--host", "--prompt", "--close-from", "--role", "--type",
+                       "--command-timeout", "--other-user", "--chdir", "--chroot"}),
     "doas": frozenset({"-u"}),
-    "env": frozenset({"-u", "-C", "-S"}),
-    "nice": frozenset({"-n"}),
-    "timeout": frozenset({"-s", "-k"}),
-    "stdbuf": frozenset({"-i", "-o", "-e"}),
-    "xargs": frozenset({"-I", "-n", "-P", "-d", "-L", "-s", "-a", "-E", "-l"}),
-    "command": frozenset(), "exec": frozenset(), "nohup": frozenset(),
+    "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "xargs": frozenset({"-I", "-n", "-P", "-d", "-L", "-s", "-a", "-E", "-l", "--arg-file",
+                        "--delimiter", "--max-args", "--max-procs", "--max-lines", "--max-chars",
+                        "--process-slot-var"}),
+    "command": frozenset(), "exec": frozenset({"-a"}), "nohup": frozenset(),
     "time": frozenset(), "builtin": frozenset(),
+    # modificateurs zsh / lanceurs : la commande suit
+    "noglob": frozenset(), "nocorrect": frozenset(), "-": frozenset(), "coproc": frozenset(),
+    "setsid": frozenset(), "busybox": frozenset(),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid",
+                         "--pgid", "--uid"}),
+    "flock": frozenset({"-w", "--timeout", "-E", "--conflict-exit-code"}),
+    "chrt": frozenset(), "taskset": frozenset(), "chroot": frozenset({"--userspec", "--groups"}),
     # mots-cles de shell : la commande suit
     "{": frozenset(), "}": frozenset(), "!": frozenset(), "if": frozenset(),
     "then": frozenset(), "else": frozenset(), "elif": frozenset(), "do": frozenset(),
     "while": frozenset(), "until": frozenset(),
 }
+# Prefixes dont un argument positionnel precede la commande (duree, verrou, priorite, masque...).
+_PREFIX_POSITIONALS = {"timeout": 1, "flock": 1, "chrt": 1, "taskset": 1, "chroot": 1}
+# Prefixes qui executent une CHAINE (`env -S 'rm x'`, `flock f -c 'rm x'`) : non analysable.
+# Valeur = (lettre courte, option longue).
+_PREFIX_SHELL_STRING = {"env": ("S", "--split-string"), "flock": ("c", "--command")}
+_CD_CMDS = frozenset({"cd", "pushd", "popd", "chdir"})
+_PS_CD_CMDS = frozenset({"cd", "chdir", "sl", "set-location", "push-location", "pushd",
+                         "pop-location", "popd"})
 _ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=")
 _REDIR_OUT = frozenset({">", ">>", ">|", "&>", "&>>", ">&"})
 _REDIR_IN = frozenset({"<", "<<", "<<<", "<&"})
-_HEREDOC_OP = re.compile(
-    r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|(\\)?([A-Za-z_][A-Za-z0-9_]*))"
-)
+# Delimiteur de heredoc nu accepte (sinon : ValueError, fail-closed).
+_HEREDOC_BARE = re.compile(r"[A-Za-z0-9_.+-]+")
+_HEREDOC_WORD_END = " \t\r\n;|&()<>"
+_DEV_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/fd/1", "/dev/fd/2",
+                        "/dev/tty"})
+_HEREDOC_DONE = "<<<''"   # operateur de heredoc deja traite (corps retire)
 _MAX_SUBST_DEPTH = 6
 
 
-def _skip_arith(line: str, i: int) -> int:
-    """`i` sur `$((` ou `((` : index apres la `))` fermante de la ligne (fin de ligne si non fermee).
+def _skip_arith(text: str, i: int) -> int:
+    """`i` sur la `(` de `$((` ou `((` : index apres la `))` fermante (fin du texte si non fermee).
     Un `<<` y est un decalage arithmetique, pas un heredoc."""
-    depth, j, n = 0, i, len(line)
+    depth, j, n = 0, i, len(text)
     while j < n:
-        if line[j] == "(":
+        if text[j] == "(":
             depth += 1
-        elif line[j] == ")":
+        elif text[j] == ")":
             depth -= 1
             if depth == 0:
                 return j + 1
@@ -521,46 +572,228 @@ def _skip_arith(line: str, i: int) -> int:
     return n
 
 
-def _find_heredocs(line: str) -> list[tuple[str, bool, bool]]:
-    """Operateurs `<<[-]WORD` d'une ligne, hors quotes et hors `$((...))` :
-    liste de (delimiteur, retire_tabs, quote). `quote` : delimiteur quote (`'EOF'`, `"EOF"`,
-    `\\EOF`) -> corps litteral ; sinon `$(...)` et backticks s'y executent."""
+def _heredoc_delim(cmd: str, j: int) -> tuple[str, bool, int]:
+    """`j` = debut du mot delimiteur (apres `<<[-]` et les blancs). Retourne (delimiteur, quote, fin).
+
+    Formes acceptees : `'WORD'`, `"WORD"` (sans `\\`, `$`, backtick), `\\WORD` et un mot nu
+    (`_HEREDOC_BARE`). Toute autre forme (composite `E"O"F` / `'E'OF`, dynamique `$x`, vide) leve
+    ValueError : un delimiteur mal lu ferait passer la suite de la commande pour le corps (fail-open).
+    """
+    n, k = len(cmd), j
+    while k < n and cmd[k] not in _HEREDOC_WORD_END:
+        if cmd[k] in "'\"":
+            q = cmd.find(cmd[k], k + 1)
+            if q < 0:
+                raise ValueError("delimiteur de heredoc non analysable")
+            k = q + 1
+        elif cmd[k] == "\\":
+            k += 2
+        else:
+            k += 1
+    word = cmd[j:min(k, n)]
+    if len(word) >= 3 and word[0] == word[-1] and word[0] in "'\"":
+        inner = word[1:-1]
+        if word[0] not in inner and not (word[0] == '"' and any(ch in inner for ch in "\\$`")):
+            return inner, True, k
+    elif word.startswith("\\") and _HEREDOC_BARE.fullmatch(word[1:]):
+        return word[1:], True, k
+    elif _HEREDOC_BARE.fullmatch(word):
+        return word, False, k
+    raise ValueError(f"delimiteur de heredoc incertain `{word}`")
+
+
+def _match_brace(cmd: str, j: int) -> int:
+    """`j` = index apres `${` : index apres la `}` fermante (quotes et `${` imbriques sautes).
+    Non fermee -> ValueError."""
+    depth, n = 1, len(cmd)
+    while j < n:
+        c = cmd[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c in "'\"":
+            k = cmd.find(c, j + 1)
+            if k < 0:
+                raise ValueError("quote non fermee dans `${...}`")
+            j = k + 1
+            continue
+        if cmd.startswith("${", j):
+            depth += 1
+            j += 2
+            continue
+        if c == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    raise ValueError("`${` non ferme")
+
+
+def _dq_expansion_end(cmd: str, i: int) -> int | None:
+    """Dans une chaine `"..."` : fin de l'expansion qui commence en `i` (`$((`, `$(`, `${`, backtick),
+    ou None. Ses `"` internes ouvrent une chaine IMBRIQUEE (ne ferment pas la chaine englobante) :
+    l'expansion est sautee d'un bloc. Non fermee -> ValueError."""
+    if cmd.startswith("$((", i):
+        end = _skip_arith(cmd, i + 1)
+        if not cmd[:end].endswith("))"):
+            raise ValueError("expression arithmetique non fermee")
+        return end
+    if cmd.startswith("$(", i):
+        return _match_paren(cmd, i + 2)[1]
+    if cmd.startswith("${", i):
+        return _match_brace(cmd, i + 2)
+    if cmd[i] == "`":
+        return _match_backtick(cmd, i + 1)[1]
+    return None
+
+
+def _heredoc_scan(command: str, strict: bool = True) -> tuple[str, list[tuple[str, bool, bool]]]:
+    """Parcours UNIQUE de la commande (etat des quotes conserve d'une ligne a l'autre).
+
+    Retourne (commande sans les corps de heredoc, operateurs [(delimiteur, retire_tabs, quote)]).
+    Corps NON quote : ses `$(...)` / backticks s'executent -> reinjectes comme lignes `: $(...)`.
+    Ignore les `<<` quotes, commentes, dans `$((...))` / `((...))`. Fail-closed (ValueError, si
+    `strict`) : `<<` dans `${...}` ou `[...]` (bash n'y voit pas de heredoc), delimiteur incertain,
+    quote ouverte sur la ligne d'un heredoc en attente, heredoc non termine, heredoc dans un `$(...)`
+    ou des backticks fermes avant la fin de sa ligne. Dans `"..."`, une expansion (`$(...)`, `${...}`,
+    backticks) est sautee d'un bloc : ses `"` sont imbriques.
+    """
+    out: list[str] = []
     found: list[tuple[str, bool, bool]] = []
-    quote = None
-    i, n = 0, len(line)
+    pending: list[tuple[str, bool, bool]] = []
+    quote: str | None = None   # "'", '"' ou "$'"
+    brace = 0                  # profondeur de `${...}` hors quotes
+    bracket = False            # `[` ouvert dans le mot courant (`a[1<<2]=x`)
+    stack: list[str] = []      # `(` / `$(` ouverts hors quotes
+    bt = False                 # dans des backticks hors quotes
+    ctx: list[tuple[int, bool]] = []   # (profondeur, backtick) de chaque heredoc en attente
+    i, n = 0, len(command)
     while i < n:
-        c = line[i]
-        if quote:
-            if c == "\\" and quote == '"':
+        c = command[i]
+        if quote is not None:
+            if c == "\n" and pending:
+                raise ValueError("heredoc ambigu : quote ouverte sur la ligne de l'operateur")
+            if c == "\\" and quote != "'":
+                out.append(command[i:i + 2])
                 i += 2
                 continue
-            if c == quote:
+            if quote == '"' and c in "$`":
+                end = _dq_expansion_end(command, i)
+                if end is not None:
+                    out.append(command[i:end])
+                    i = end
+                    continue
+            if c == quote[-1]:
                 quote = None
+            out.append(c)
             i += 1
-        elif c == "\\":
+            continue
+        if c in " \t\r\n;|&()":
+            bracket = False
+        if c == "\\":
+            out.append(command[i:i + 2])
             i += 2
-        elif c in "'\"":
+            continue
+        if c in "'\"":
             quote = c
-            i += 1
-        elif c == "#" and (i == 0 or line[i - 1] in " \t;|&("):
-            break
-        elif line.startswith("$((", i) or (
-            line.startswith("((", i) and (i == 0 or line[i - 1] in " \t;|&")
+        elif command.startswith("$'", i):
+            quote = "$'"
+            out.append("$'")
+            i += 2
+            continue
+        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;|&("):
+            j = command.find("\n", i)
+            j = n if j < 0 else j
+            out.append(command[i:j])
+            i = j
+            continue
+        elif command.startswith("$((", i) or (
+            command.startswith("((", i) and (i == 0 or command[i - 1] in " \t\n;|&(")
         ):
-            i = _skip_arith(line, i + 1 if line.startswith("$((", i) else i)
-        elif line.startswith("<<<", i):
+            end = _skip_arith(command, i + 1 if c == "$" else i)
+            out.append(command[i:end])
+            i = end
+            continue
+        elif command.startswith("${", i):
+            brace += 1
+            out.append("${")
+            i += 2
+            continue
+        elif command.startswith("$(", i):
+            stack.append("$(")
+            out.append("$(")
+            i += 2
+            continue
+        elif c == "(":
+            stack.append("(")
+        elif c == ")":
+            if stack:
+                stack.pop()
+        elif c == "`":
+            bt = not bt
+        elif c == "}" and brace:
+            brace -= 1
+        elif c == "[":
+            bracket = True
+        elif c == "]":
+            bracket = False
+        elif command.startswith("<<<", i):
+            out.append("<<<")
             i += 3
-        elif line.startswith("<<", i):
-            m = _HEREDOC_OP.match(line, i)
-            if m:
-                delim = m.group(2) or m.group(3) or m.group(5)
-                found.append((delim, m.group(1) == "-", bool(m.group(2) or m.group(3) or m.group(4))))
-                i = m.end()
-            else:
-                i += 2
-        else:
+            continue
+        elif command.startswith("<<", i):
+            if (brace or bracket) and strict:
+                raise ValueError("`<<` ambigu (dans `${...}` ou `[...]`)")
+            j = i + 2
+            tabs = j < n and command[j] == "-"
+            j += 1 if tabs else 0
+            while j < n and command[j] in " \t":
+                j += 1
+            delim, quoted, end = _heredoc_delim(command, j)
+            found.append((delim, tabs, quoted))
+            pending.append((delim, tabs, quoted))
+            ctx.append((len(stack), bt))
+            out.append(_HEREDOC_DONE)   # neutralise : une substitution reanalysee n'y revoit pas d'operateur
+            i = end
+            continue
+        elif c == "\n":
+            if strict and any(d > len(stack) or (b and not bt) for d, b in ctx):
+                raise ValueError("heredoc dans une substitution fermee avant la fin de sa ligne")
+            out.append("\n")
             i += 1
-    return found
+            for delim, tabs, quoted in pending:
+                body: list[str] = []
+                closed = False
+                while i < n:
+                    j = command.find("\n", i)
+                    line = command[i:] if j < 0 else command[i:j]
+                    i = n if j < 0 else j + 1
+                    if (line.lstrip("\t") if tabs else line).rstrip("\r") == delim:
+                        closed = True
+                        break
+                    body.append(line)
+                if not closed and strict:
+                    raise ValueError(f"heredoc `{delim}` non termine")
+                if not quoted:
+                    out.extend(": $(" + sub + ")\n" for sub in _body_substitutions("\n".join(body)))
+            pending = []
+            ctx = []
+            continue
+        out.append(c)
+        i += 1
+    if pending and strict:
+        raise ValueError("heredoc sans corps (non termine)")
+    text = "".join(out)
+    if text.endswith("\n") and not command.endswith("\n"):
+        text = text[:-1]
+    return text, found
+
+
+def _find_heredocs(line: str) -> list[tuple[str, bool, bool]]:
+    """Operateurs `<<[-]WORD` d'une ligne (cf. `_heredoc_scan`, non strict) :
+    liste de (delimiteur, retire_tabs, quote). `quote` : delimiteur quote (`'EOF'`, `"EOF"`,
+    `\\EOF`) -> corps litteral ; sinon `$(...)` et backticks s'y executent."""
+    return _heredoc_scan(line, strict=False)[1]
 
 
 def _body_substitutions(body: str) -> list[str]:
@@ -589,27 +822,10 @@ def _strip_heredocs(command: str) -> str:
     ils sont reinjectes comme lignes `$(...)` a analyser.
 
     Le contenu d'un `python - <<'EOF' ... a > b ... EOF` ne doit pas faire lire un `>` comme
-    une redirection. Heredoc non termine : le reste de la commande est le corps (comme bash).
+    une redirection. Fail-closed (ValueError) : heredoc non termine, delimiteur incertain, `<<`
+    ambigu (cf. `_heredoc_scan`) -- un heredoc mal reconnu sortirait la suite de l'analyse.
     """
-    out: list[str] = []
-    pending: list[tuple[str, bool, bool]] = []
-    body: list[str] = []
-    for line in command.split("\n"):
-        if pending:
-            delim, tabs, quoted = pending[0]
-            if (line.lstrip("\t") if tabs else line).rstrip("\r") == delim:
-                pending.pop(0)
-                if not quoted:
-                    out.extend("$(" + sub + ")" for sub in _body_substitutions("\n".join(body)))
-                body = []
-            else:
-                body.append(line)
-            continue
-        out.append(line)
-        pending.extend(_find_heredocs(line))
-    if pending and not pending[0][2]:  # heredoc non quote non termine : corps jusqu'a la fin
-        out.extend("$(" + sub + ")" for sub in _body_substitutions("\n".join(body)))
-    return "\n".join(out)
+    return _heredoc_scan(command)[0]
 
 
 def _match_paren(cmd: str, i: int) -> tuple[str, int]:
@@ -647,6 +863,58 @@ def _match_backtick(cmd: str, i: int) -> tuple[str, int]:
         else:
             j += 1
     raise ValueError("substitution backtick non fermee")
+
+
+def _arith_end(cmd: str, j: int, subs: list[str]) -> int | None:
+    """`j` = index apres `$((` / `((`. Index apres la `))` fermante si c'est une expression
+    arithmetique (ses `$(...)` / backticks vont dans `subs` : ils s'executent), None si la
+    parenthese se ferme seule (`$((cmd); x)` = substitution de commande). Non fermee -> ValueError."""
+    depth, n = 2, len(cmd)
+    while j < n:
+        c = cmd[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c in "'\"":
+            k = cmd.find(c, j + 1)
+            if k < 0:
+                raise ValueError("quote non fermee dans une expression arithmetique")
+            j = k + 1
+            continue
+        if cmd.startswith("$((", j):
+            end = _arith_end(cmd, j + 3, subs)
+            if end is not None:
+                j = end
+                continue
+        if cmd.startswith("$(", j):
+            inner, j = _match_paren(cmd, j + 2)
+            subs.append(inner)
+            continue
+        if c == "`":
+            inner, j = _match_backtick(cmd, j + 1)
+            subs.append(inner)
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 1:
+                return j + 2 if cmd.startswith("))", j) else None
+        j += 1
+    raise ValueError("expression arithmetique non fermee")
+
+
+def _ansi_c_end(cmd: str, j: int) -> int:
+    """`j` = index apres `$'` : index apres la quote fermante (`\\'` est echappe). Non fermee -> ValueError."""
+    n = len(cmd)
+    while j < n:
+        if cmd[j] == "\\":
+            j += 2
+        elif cmd[j] == "'":
+            return j + 1
+        else:
+            j += 1
+    raise ValueError("quote $'...' non fermee")
 
 
 def _tokenize(cmd: str, ps: bool, subs: list[str]) -> list[tuple[str, str]]:
@@ -720,6 +988,10 @@ def _tokenize(cmd: str, ps: bool, subs: list[str]) -> list[tuple[str, str]]:
                         raise ValueError("guillemet non ferme")
                     buf.append(cmd[i + 1])
                     i += 2
+                elif ch == "$" and not ps and cmd.startswith("$((", i) and (
+                        (end := _arith_end(cmd, i + 3, subs)) is not None):
+                    buf.append("$ARITH")
+                    i = end
                 elif ch == "$" and cmd.startswith("$(", i):
                     inner, i = _match_paren(cmd, i + 2)
                     subs.append(inner)
@@ -731,6 +1003,21 @@ def _tokenize(cmd: str, ps: bool, subs: list[str]) -> list[tuple[str, str]]:
                 else:
                     buf.append(ch)
                     i += 1
+        elif c == "$" and not ps and cmd.startswith("$'", i):
+            j = _ansi_c_end(cmd, i + 2)   # chaine ANSI-C : `$'rm'` reste NON litteral (`$`)
+            buf.append(cmd[i:j])
+            has = quoted = True
+            i = j
+        elif c == "$" and not ps and cmd.startswith("$((", i) and (
+                (end := _arith_end(cmd, i + 3, subs)) is not None):
+            buf.append("$ARITH")   # arithmetique : `$((2>1))` n'est pas une redirection
+            has = True
+            i = end
+        elif c == "(" and not ps and not has and cmd.startswith("((", i) and (
+                not toks or toks[-1][0] == "op" or toks[-1][1] in _PREFIXES) and (
+                (end := _arith_end(cmd, i + 2, subs)) is not None):
+            toks.append(("w", "((arith))"))   # commande arithmetique `(( a > b ))`
+            i = end
         elif c == "$" and cmd.startswith("$(", i):
             inner, i = _match_paren(cmd, i + 2)
             subs.append(inner)
@@ -790,11 +1077,18 @@ def _split_simple_commands(command: str, ps: bool = False):
         words, redirs = [], []
 
     i = 0
+    cond = False   # dans `[[ ... ]]` : `<` / `>` sont des comparaisons, pas des redirections
     while i < len(toks):
         kind, text = toks[i]
         if kind == "w" and text in ("{", "}"):
             push()  # accolade de groupe / de scriptblock (`ForEach-Object { rm $_ }`)
         elif kind == "w":
+            if not ps and text == "[[" and all(w in _PREFIXES for w in words):
+                cond = True
+            elif text == "]]":
+                cond = False
+            words.append(text)
+        elif cond and text in ("<", ">"):
             words.append(text)
         elif text in _REDIR_OUT or text in _REDIR_IN:
             if i + 1 < len(toks) and toks[i + 1][0] == "w":
@@ -808,6 +1102,8 @@ def _split_simple_commands(command: str, ps: bool = False):
             push()
         i += 1
     push()
+    if cond:
+        raise ValueError("`[[` non ferme")
     return commands, subs
 
 
@@ -825,19 +1121,23 @@ def _tmp_roots() -> list[Path]:
 
 
 def _allowed_target(
-    target: str, root: Path, battle_id: str | None, ps: bool = False, state_root: Path | None = None
+    target: str, root: Path, battle_id: str | None, ps: bool = False, state_root: Path | None = None,
+    cwd_known: bool = True,
 ) -> bool:
-    """True si une gate peut ecrire ici (C2-B) : `/dev/null` (`$null` en PowerShell), un
-    `*.log` directement dans `.legion/battles/<active>/` (hors `ci-failed-*`), ou un chemin
-    absolu sous le dossier temporaire du systeme, hors du depot. Cible non resolue
-    (`$`, backtick, glob, `~`) -> False.
+    """True si une gate peut ecrire ici (C2-B) : `/dev/null` (et `/dev/stdout`, `/dev/stderr`,
+    `/dev/fd/1|2`, `/dev/tty` ; `$null` en PowerShell), un `*.log` directement dans
+    `.legion/battles/<active>/` (hors `ci-failed-*`), ou un chemin absolu sous le dossier
+    temporaire du systeme, hors du depot. Cible non resolue (`$`, backtick, glob, `~`) -> False.
 
     `root` = racine d'edition (cwd du hook) ; `state_root` = racine d'etat (depot principal depuis
     un worktree, GH#68), par defaut `root` : les `*.log` autorises vivent sous
-    `state_root/.legion/battles/<id>/`, et une cible absolue sous l'une OU l'autre racine est interdite."""
-    if target == "/dev/null" or (ps and target.casefold() == "$null"):
+    `state_root/.legion/battles/<id>/`, et une cible absolue sous l'une OU l'autre racine est interdite.
+    `cwd_known` faux (un `cd` precede, B31) : cible relative -> False (cwd du shell inconnu)."""
+    if target in _DEV_SINKS or (ps and target.casefold() == "$null"):
         return True
     if not target or any(ch in target for ch in "$`*?{") or target.startswith("~"):
+        return False
+    if not cwd_known and not Path(target).is_absolute():
         return False
     try:
         raw = Path(target)
@@ -898,29 +1198,184 @@ def _flag_block_has(arg: str, flag: str, stops: str) -> bool:
     return False
 
 
+def _long_abbrev(arg: str, full: str, min_len: int) -> bool:
+    """True si `arg` (`--nom` ou `--nom=valeur`) vaut `full` ou une abreviation GNU d'au moins
+    `min_len` caracteres (`--in-pl` == `--in-place`, getopt_long). Fail-closed : une abreviation
+    ambigue (que l'outil refuserait) compte aussi."""
+    name = arg.split("=", 1)[0]
+    return name.startswith("--") and len(name) >= min(min_len, len(full)) and full.startswith(name)
+
+
+def _scan_opts(args: list[str], short_arg: str, long_arg=()) -> list[tuple[str, str | None]]:
+    """Options d'une ligne de commande style GNU : [(nom, valeur)], jusqu'a `--`.
+
+    Bloc court (`-sSLo f`, `-osrc/a`, `-tsrc`) lu lettre a lettre : une lettre de `short_arg` prend
+    le reste du bloc, sinon le mot suivant. Option longue : `--x=v`, ou `--x v` quand `--x` abrege
+    une option de `long_arg` (couples (nom complet, longueur mini)) ; sinon valeur None."""
+    out: list[tuple[str, str | None]] = []
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a == "--":
+            break
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if eq:
+                out.append((name, val))
+            elif any(_long_abbrev(name, full, m) for full, m in long_arg):
+                out.append((name, args[k + 1] if k + 1 < len(args) else ""))
+                k += 1
+            else:
+                out.append((name, None))
+        elif a.startswith("-") and len(a) > 1:
+            for j in range(1, len(a)):
+                ch = a[j]
+                if ch in short_arg:
+                    val = a[j + 1:]
+                    if not val and k + 1 < len(args):
+                        val = args[k + 1]
+                        k += 1
+                    out.append(("-" + ch, val))
+                    break
+                out.append(("-" + ch, None))
+        k += 1
+    return out
+
+
 def _git_config_writes(rest: list[str]) -> bool:
     """True si `git config ...` ecrit (config locale : fsmonitor, hooksPath, excludesFile...).
-    Formes de lecture : `--get*`, `--list`/`-l`, une seule cle (`--show-*` ne suffit pas)."""
+    Formes de lecture : `get`/`list`, `--get*`, `--list`/`-l`, une seule cle (`--show-*` ne suffit
+    pas). Option hors des listes blanches (ou abreviation : `--unse`) -> ecriture presumee."""
     if rest and rest[0] in _GIT_CONFIG_SUBCMD_WRITE:
         return True
-    if any(a.startswith(_GIT_CONFIG_WRITE) for a in rest):
-        return True
-    if any(a.startswith(_GIT_CONFIG_READ) for a in rest):
+    reading = bool(rest) and rest[0] in ("get", "list")
+    if reading:
+        rest = rest[1:]
+    for a in rest:
+        if a == "--":
+            break
+        if a.startswith("-") and len(a) > 1:
+            name = a.split("=", 1)[0]
+            if name in _GIT_CONFIG_READ_OPTS:
+                reading = True
+            elif name not in _GIT_CONFIG_MOD_OPTS:
+                return True
+    if reading:
         return False
     return len(_non_options(rest)) >= 2  # `git config <cle> <valeur>`
 
 
-def _git_subcommand(args: list[str]) -> tuple[str | None, list[str]]:
-    i = 0
+def _git_list_writes(rest: list[str], read_opts: frozenset, tag: bool = False) -> bool:
+    """`git branch` / `git tag` : True sauf forme de listage. Options en liste blanche ; un
+    operande n'est permis qu'avec `-l`/`--list` ou comme valeur de `--contains`, `--merged`..."""
+    listing = operands = False
+    k = 0
+    while k < len(rest):
+        a = rest[k]
+        name = a.split("=", 1)[0]
+        if a == "--":
+            operands = operands or k + 1 < len(rest)
+            break
+        if name in _GIT_LIST_VALUE_OPTS:
+            if "=" not in a and k + 1 < len(rest) and not rest[k + 1].startswith("-"):
+                k += 1
+        elif tag and a.startswith("-n") and (a[2:] == "" or a[2:].isdigit()):
+            pass   # `git tag -n5` : lignes d'annotation affichees
+        elif a.startswith("-") and len(a) > 1:
+            if name not in read_opts:
+                return True   # option d'ecriture ou inconnue (`-f`, `-d`, `--del`...)
+            listing = listing or name in ("-l", "--list")
+        else:
+            operands = True
+        k += 1
+    return operands and not listing
+
+
+_GIT_ENV_EXEC = frozenset({"PAGER", "EDITOR", "VISUAL", "LESSOPEN", "LESSCLOSE", "SSH_ASKPASS"})
+_GIT_ENV_SAFE = frozenset({"GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS"})
+
+
+def _git_env_exec(assign: str) -> bool:
+    """`NOM=valeur` qui peut faire executer une commande a git (`GIT_EXTERNAL_DIFF`, `GIT_CONFIG_*`,
+    `GIT_SSH_COMMAND`, `GIT_PAGER`, `PAGER`...) : le filtre `-c` serait contourne. Permis :
+    `GIT_TERMINAL_PROMPT`, `GIT_OPTIONAL_LOCKS`, et `PAGER`/`GIT_PAGER` vides ou `cat`."""
+    name, _, value = assign.partition("=")
+    name = name.split("[", 1)[0].rstrip("+")
+    if name in _GIT_ENV_SAFE or (name in ("PAGER", "GIT_PAGER") and value in ("", "cat")):
+        return False
+    return name.startswith("GIT_") or name in _GIT_ENV_EXEC
+
+
+def _git_hits(args: list[str]) -> list[str]:
+    """Motifs d'ecriture d'un `git` de gate (LISTE BLANCHE, fail-closed).
+
+    Options globales : `-c <cle>` hors cles d'affichage (`_GIT_C_SAFE` : pas d'alias, pager,
+    fsmonitor...), `--config-env`, `--exec-path=` -> hit. Sous-commande : `_GIT_READONLY` (sans
+    `--output`, sans `git grep -O`), formes conditionnelles, sinon hit `git <sub>`."""
+    hits: list[str] = []
+    i, sub, rest = 0, None, []
     while i < len(args):
         a = args[i]
-        if a in _GIT_OPT_ARG:
+        if a == "-c":
+            key = args[i + 1].split("=", 1)[0] if i + 1 < len(args) else ""
+            if not _GIT_C_SAFE.fullmatch(key):
+                hits.append("git -c")
+            i += 2
+        elif a.startswith(("--config-env", "--exec-path=")):
+            hits.append("git " + a.split("=", 1)[0])
+            i += 2 if a == "--config-env" else 1
+        elif a in _GIT_OPT_ARG:
             i += 2
         elif a.startswith("-"):
             i += 1
         else:
-            return a, args[i + 1 :]
-    return None, []
+            sub, rest = a, args[i + 1:]
+            break
+    if sub is None:
+        return hits
+    if any(_long_abbrev(a, "--output", 5) for a in rest):   # `git log --output=src/x`
+        hits.append(f"git {sub} --output")
+    if sub in _GIT_READONLY:
+        if sub == "grep" and any(
+            _long_abbrev(a, "--open-files-in-pager", 4)
+            or (a.startswith("-") and not a.startswith("--") and "O" in a[1:]) for a in rest
+        ):
+            hits.append("git grep -O")   # lance une commande (pager)
+        return hits
+    nonopt = _non_options(rest)
+    first = nonopt[0] if nonopt else None
+    label = f"git {sub}"
+    if sub == "config":
+        write = _git_config_writes(rest)
+    elif sub == "branch":
+        write = _git_list_writes(rest, _GIT_BRANCH_READ_OPTS)
+    elif sub == "tag":
+        write = _git_list_writes(rest, _GIT_TAG_READ_OPTS, tag=True)
+    elif sub == "hash-object":
+        write = any(a == "-w" or (a.startswith("-") and not a.startswith("--") and "w" in a[1:])
+                    for a in rest)
+        label = "git hash-object -w"
+    elif sub == "stash":
+        write = not rest or rest[0] not in ("list", "show")
+    elif sub == "worktree":
+        write = first != "list"
+        label = f"git worktree {first}" if first else label
+    elif sub == "apply":
+        write = not any(a in _GIT_APPLY_READONLY for a in rest) or any(
+            _long_abbrev(a, "--apply", 4) for a in rest)   # `--stat --apply` applique
+    elif sub == "remote":
+        write = first not in (None, "show", "get-url")
+    elif sub == "reflog":
+        write = first in ("expire", "delete", "drop", "write")
+    elif sub == "symbolic-ref":
+        write = len(nonopt) > 1 or any(a in ("-d", "--delete") for a in rest)
+    elif sub == "notes":
+        write = first not in (None, "list", "show")
+    else:
+        write = True   # hors liste blanche : fetch, checkout-index, read-tree, alias...
+    if write:
+        hits.append(label)
+    return hits
 
 
 def _command_name(word: str, ps: bool) -> str:
@@ -931,67 +1386,168 @@ def _command_name(word: str, ps: bool) -> str:
     return name.casefold() if ps else name
 
 
-def _tar_extracts(args: list[str]) -> bool:
-    for k, a in enumerate(args):
-        if a in ("--extract", "--get") or a.startswith("--to-command"):
-            return True
-        if a.startswith("--"):
-            continue
-        if a.startswith("-") and "x" in a[1:].split("=")[0] and len(a) > 1:
-            return True
-        if k == 0 and not a.startswith("-") and a.isalpha() and "x" in a:
-            return True  # forme ancienne : `tar xzf a.tgz`
-    return False
+def _non_literal(word: str) -> bool:
+    """Nom de commande Bash non litteral : expansion (`$x`, `${...}`, `$'rm'`, `$SUB`), backtick,
+    glob ou accolades (`r?`, `{rm,-rf,x}`) -> le vrai nom est inconnu (fail-closed). `[`/`[[` exclus."""
+    if word in ("[", "[["):
+        return False
+    return any(ch in word for ch in "$`*?[{")
+
+
+def _tar_hits(args: list[str], ok) -> list[str]:
+    """`tar` : extraction (`-x`, `--extract` et ses abreviations, `--get`, `--to-command`,
+    `--delete`) -> hit ; creation/ajout (`-c`/`-r`/`-u`/`-A`) vers une archive non autorisee -> hit."""
+    if args and not args[0].startswith("-") and args[0].isalpha():   # forme ancienne : `tar xzf a.tgz`
+        letters, args = args[0], args[1:]
+        if "x" in letters:
+            return ["tar -x"]
+        if "f" in letters and any(ch in letters for ch in "cruA"):
+            tgt = args[0] if args else ""
+            if tgt != "-" and not ok(tgt):
+                return ["tar -f"]
+            args = args[1:]
+    opts = _scan_opts(args, "fCbTXKNLgVHI", (("--file", 6), ("--directory", 5)))
+    names = [o for o, _ in opts]
+    if "-x" in names or any(_long_abbrev(o, full, m) for o in names for full, m in (
+            ("--extract", 5), ("--get", 4), ("--to-command", 6), ("--delete", 6))):
+        return ["tar -x"]
+    if any(o in ("-c", "-r", "-u", "-A") for o in names) or any(
+            _long_abbrev(o, full, m) for o in names for full, m in (
+                ("--create", 4), ("--append", 4), ("--update", 4), ("--concatenate", 6),
+                ("--catenate", 5))):
+        for o, v in opts:
+            if (o == "-f" or _long_abbrev(o, "--file", 6)) and v != "-" and not ok(v or ""):
+                return ["tar -f"]
+    return []
+
+
+_CURL_SHORT_ARG = "AbcCdDeEFHKmoPQrtTuUwxXyYz"   # options courtes de curl qui prennent une valeur
+_CURL_WRITE_LONG = (("--output", 5), ("--dump-header", 4), ("--cookie-jar", 10), ("--trace", 7),
+                    ("--trace-ascii", 9), ("--stderr", 5), ("--libcurl", 5), ("--etag-save", 8),
+                    ("--hsts", 6), ("--alt-svc", 5))
+
+
+def _curl_hits(args: list[str], ok) -> list[str]:
+    """`curl` ecrit : `-o`/`-D`/`-c` (blocs `-sSLo f`, `-osrc/a` compris) et options longues
+    d'ecriture vers une cible non autorisee (`-` = sortie standard) ; `-O`/`-J`/`--remote-*`
+    (fichier dans le cwd) ; `-K`/`--config` (fichier de config non lu par le filtre)."""
+    for name, val in _scan_opts(args, _CURL_SHORT_ARG, _CURL_WRITE_LONG):
+        if name in ("-O", "-J", "-K") or name.startswith("--remote-") or _long_abbrev(
+                name, "--config", 6):
+            return ["curl -o"]
+        if name in ("-o", "-D", "-c") or any(_long_abbrev(name, f, m) for f, m in _CURL_WRITE_LONG):
+            if val is None or (val != "-" and not ok(val)):
+                return ["curl -o"]
+    return []
+
+
+def _wget_hits(args: list[str], ok) -> list[str]:
+    """`wget` ecrit un fichier sauf `--spider` ou `-O -` ; `-O`/`-o`/`-a` vers une cible non
+    autorisee (meme avec `--spider`) ou `-e` (commande wgetrc) -> hit."""
+    doc, spider = None, False
+    for name, val in _scan_opts(args, "OoaPiBtTwQlARDIXUe", (
+            ("--output-document", 10), ("--output-file", 10), ("--append-output", 5),
+            ("--directory-prefix", 5), ("--execute", 5))):
+        if name == "-e" or _long_abbrev(name, "--execute", 5):
+            return ["wget"]
+        if name in ("-o", "-a") or _long_abbrev(name, "--output-file", 10) or _long_abbrev(
+                name, "--append-output", 5):
+            if not ok(val or ""):
+                return ["wget"]
+        elif name == "-O" or _long_abbrev(name, "--output-document", 10):
+            doc = val or ""
+        elif name == "--spider":
+            spider = True
+    if doc is not None:
+        return [] if doc == "-" or ok(doc) else ["wget"]
+    return [] if spider else ["wget"]
 
 
 _SED_WRITE = re.compile(r"(?:/[gpIiMmeE0-9]*w[ \t]*\S)|(?:(?:^|[;{}\n])[ \t]*(?:\d+|\$|/[^/\n]*/)?[ \t]*w[ \t]+\S)")
 
 
 def _argv_hits(
-    words: list[str], ps: bool, root: Path, battle_id: str | None, state_root: Path | None = None
+    words: list[str], ps: bool, root: Path, battle_id: str | None, state_root: Path | None = None,
+    st: dict | None = None,
 ) -> list[str]:
-    """Motifs d'ecriture d'une commande simple (mots deja decoupes)."""
+    """Motifs d'ecriture d'une commande simple (mots deja decoupes).
+
+    `st` : etat partage de la sequence (`st["cd"]` vrai apres un `cd`/`pushd`/`popd` : cwd du shell
+    inconnu, une cible relative n'est plus autorisee, B31)."""
     hits: list[str] = []
     i, via_xargs = 0, False
+    cwd_known = not (st or {}).get("cd")
+
+    def prefix_opts(key: str) -> list[str] | None:
+        """Saute les options du prefixe `key` ; hit si une option execute une chaine shell."""
+        nonlocal i
+        takes = _PREFIXES[key]
+        shell_opt = _PREFIX_SHELL_STRING.get(key)
+        stops = "".join(t[1] for t in takes if len(t) == 2)
+        while i < len(words) and words[i].startswith("-") and len(words[i]) > 1:
+            opt = words[i]
+            if shell_opt and (_long_abbrev(opt, shell_opt[1], 3)
+                              or _flag_block_has(opt, shell_opt[0], stops)):
+                return [f"{key} {opt} (chaine shell non analysable)"]
+            i += 2 if opt in takes else 1
+        return None
+
+    env_names: list[str] = []
     while i < len(words):
         w = words[i]
         if _ASSIGN.match(w):
+            env_names.append(w)
             i += 1
             continue
+        if not ps and _non_literal(w):
+            return [f"commande non litterale `{w}`"]
         key = _command_name(w, ps)   # basename : `/usr/bin/env rm x` == `env rm x`
         if key not in _PREFIXES:
             break
         via_xargs = via_xargs or key == "xargs"
-        takes = _PREFIXES[key]
         i += 1
-        while i < len(words) and words[i].startswith("-") and len(words[i]) > 1:
-            i += 2 if words[i] in takes else 1
-        if key == "timeout" and i < len(words):
-            i += 1  # duree
+        blocked = prefix_opts(key)
+        if blocked:
+            return blocked
+        if key in _PREFIX_POSITIONALS:
+            i += _PREFIX_POSITIONALS[key]   # duree, verrou, priorite, masque...
+            blocked = prefix_opts(key)        # `flock <f> -c 'rm x'`
+            if blocked:
+                return blocked
     if i >= len(words):
         return hits
     name = _command_name(words[i], ps)
     args = words[i + 1 :]
+    if st is not None and name in (_PS_CD_CMDS if ps else _CD_CMDS):
+        st["cd"] = True
+
+    def ok(target: str) -> bool:
+        return _allowed_target(target, root, battle_id, ps, state_root, cwd_known)
 
     def all_allowed(items: list[str]) -> bool:
-        return all(_allowed_target(a, root, battle_id, ps, state_root) for a in items)
+        return all(ok(a) for a in items)
 
     if name in _FILE_CMDS:
-        nonopt = _non_options(args)
-        if via_xargs or (nonopt and not all_allowed(nonopt)):
+        targets = _non_options(args)
+        if name in ("cp", "mv", "ln"):   # `-t dir`, `-tdir`, `--target-directory=dir`, `--t dir`
+            targets += [v or "" for o, v in _scan_opts(
+                args, "tS", (("--target-directory", 3), ("--suffix", 4)))
+                if o == "-t" or _long_abbrev(o, "--target-directory", 3)]
+        if via_xargs or (targets and not all_allowed(targets)):
             hits.append(name)
     elif name == "tee":
         nonopt = _non_options(args)
         if nonopt and not all_allowed(nonopt):
             hits.append("tee")
     elif name == "sed":
-        if any(a.startswith("--in-place") or _flag_block_has(a, "i", "efl") for a in args):
+        opts = _scan_opts(args, "efl", (("--expression", 4), ("--file", 4), ("--line-length", 4)))
+        if any(o == "-i" or _long_abbrev(o, "--in-place", 3) for o, _ in opts):
             hits.append("sed -i")
-        elif any(_SED_WRITE.search(a) for a in _non_options(args)):
+        elif any(_SED_WRITE.search(a) for a in _non_options(args) + [
+                v for o, v in opts if v and (o == "-e" or _long_abbrev(o, "--expression", 4))]):
             hits.append("sed w")
     elif name == "dd":
-        if any(a.startswith("of=") and not _allowed_target(a[3:], root, battle_id, ps, state_root)
-               for a in args):
+        if any(a.startswith("of=") and not ok(a[3:]) for a in args):
             hits.append("dd of=")
     elif name in ("install", "rsync", "patch"):
         if not any(a in ("--dry-run", "-n", "--list-only") for a in args):
@@ -1000,53 +1556,21 @@ def _argv_hits(
         if not any(a in ("-l", "-t", "-p", "-Z", "-v") for a in args):
             hits.append("unzip")
     elif name in ("tar", "bsdtar"):
-        if _tar_extracts(args):
-            hits.append("tar -x")
+        hits.extend(_tar_hits(args, ok))
     elif name == "curl":
-        for k, a in enumerate(args):
-            tgt = None
-            if a in ("-o", "--output") and k + 1 < len(args):
-                tgt = args[k + 1]
-            elif a.startswith("--output="):
-                tgt = a[9:]
-            elif a in ("-O", "--remote-name", "--remote-name-all", "-J"):
-                tgt = ""
-            if tgt is not None and not _allowed_target(tgt, root, battle_id, ps, state_root):
-                hits.append("curl -o")
-                break
+        hits.extend(_curl_hits(args, ok))
     elif name == "wget":
-        tgt = None
-        for k, a in enumerate(args):
-            if a in ("-O", "--output-document") and k + 1 < len(args):
-                tgt = args[k + 1]
-            elif a.startswith("--output-document="):
-                tgt = a[len("--output-document="):]
-        if "--spider" not in args and (tgt is None or (
-                tgt != "-" and not _allowed_target(tgt, root, battle_id, ps, state_root))):
-            hits.append("wget")
+        hits.extend(_wget_hits(args, ok))
     elif name == "perl":
         if any(_flag_block_has(a, "i", "eEMmIxdDCVF") for a in args):
             hits.append("perl -i")
     elif name == "git":
-        sub, rest = _git_subcommand(args)
-        if sub in _GIT_BLOCKED:
-            hits.append(f"git {sub}")
-        elif sub == "config" and _git_config_writes(rest):
-            hits.append("git config")
-        elif sub == "branch" and any(a in _GIT_BRANCH_WRITE or a.startswith("--set-upstream")
-                                     for a in rest):
-            hits.append("git branch")
-        elif sub == "tag" and any(a in _GIT_TAG_WRITE for a in rest):
-            hits.append("git tag")
-        elif sub == "hash-object" and any(a == "-w" or (a.startswith("-") and not a.startswith("--")
-                                                        and "w" in a[1:]) for a in rest):
-            hits.append("git hash-object -w")
-        elif sub == "stash" and (not rest or rest[0] not in ("list", "show")):
-            hits.append("git stash")
-        elif sub == "apply" and not any(a in _GIT_APPLY_READONLY for a in rest):
-            hits.append("git apply")
-        elif sub == "worktree" and rest and rest[0] in _GIT_WORKTREE_BLOCKED:
-            hits.append(f"git worktree {rest[0]}")
+        if any(_git_env_exec(e) for e in env_names):
+            hits.append("git avec variable d'environnement executable (GIT_*, PAGER...)")
+        hits.extend(_git_hits(args))
+    elif not ps and name in ("export", "declare", "typeset", "readonly"):
+        if any(_git_env_exec(a) for a in args if "=" in a):
+            hits.append(f"{name} GIT_*/PAGER...")
     elif name == "dotnet":
         nonopt = _non_options(args)
         sub = nonopt[0] if nonopt else None
@@ -1054,6 +1578,8 @@ def _argv_hits(
             hits.append("dotnet format sans --verify-no-changes")
         elif sub in _DOTNET_BLOCKED:
             hits.append(f"dotnet {sub}")
+        elif sub == "sln" and any(w in ("add", "remove") for w in nonopt[1:3]):
+            hits.append("dotnet sln add/remove")
     elif name in _PKG_MANAGERS:
         nonopt = _non_options(args)
         if nonopt and nonopt[0] in _PKG_BLOCKED:
@@ -1077,7 +1603,7 @@ def _argv_hits(
                     if b in (";", "+"):
                         break
                     sub_words.append(b)
-                hits.extend(_argv_hits(sub_words, ps, root, battle_id, state_root))
+                hits.extend(_argv_hits(sub_words, ps, root, battle_id, state_root, st))
     if ps and name in _PS_CMDLETS:
         hits.append(words[i])
     if ps and any(a.casefold() in ("-outfile", "-filepath", "-literalpath") for a in args) \
@@ -1089,23 +1615,25 @@ def _argv_hits(
 
 def _command_hits(
     command: str, ps: bool, root: Path, battle_id: str | None, depth: int = 0,
-    state_root: Path | None = None,
+    state_root: Path | None = None, cd: bool = False,
 ) -> list[str]:
     """Libelles des motifs d'ecriture trouves dans `command` (liste vide = rien a signaler).
 
     Leve `ValueError` si la commande n'est pas analysable (quote non fermee...) : l'appelant ferme.
+    `cd` : un `cd` precede (commande englobante) -> cwd inconnu des le depart (B31).
     """
     if depth > _MAX_SUBST_DEPTH:
         raise ValueError("substitutions trop imbriquees")
     hits: list[str] = []
     commands, subs = _split_simple_commands(command, ps)
+    st = {"cd": cd}
     for words, redirs in commands:
         for op, target in redirs:
-            if not _allowed_target(target, root, battle_id, ps, state_root):
+            if not _allowed_target(target, root, battle_id, ps, state_root, not st["cd"]):
                 hits.append(f"redirection `{op} {target}`")
-        hits.extend(_argv_hits(words, ps, root, battle_id, state_root))
+        hits.extend(_argv_hits(words, ps, root, battle_id, state_root, st))
     for sub in subs:
-        hits.extend(_command_hits(sub, ps, root, battle_id, depth + 1, state_root))
+        hits.extend(_command_hits(sub, ps, root, battle_id, depth + 1, state_root, st["cd"]))
     return hits
 
 
@@ -1371,7 +1899,7 @@ def _decide(data: dict, repo_root: Path, state_root: Path | None = None) -> tupl
     if tool_name not in WRITE_TOOLS:
         return 0, ""
 
-    file_path = (data.get("tool_input") or {}).get("file_path", "")
+    file_path = (data.get("tool_input") or {}).get(_path_key(data), "")
 
     if _IMPORT_ERROR is not None:
         fallback = _fallback_decision(data, repo_root)
@@ -1578,10 +2106,11 @@ def _anchor_relative_path(data: dict, cwd: Path, edit_root: Path) -> dict:
     if edit_root == cwd or data.get("tool_name") not in WRITE_TOOLS:
         return data
     tool_input = data.get("tool_input")
-    fp = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+    key = _path_key(data)
+    fp = tool_input.get(key) if isinstance(tool_input, dict) else None
     if not isinstance(fp, str) or not fp or os.path.isabs(fp):
         return data
-    return {**data, "tool_input": {**tool_input, "file_path": str(cwd / fp)}}
+    return {**data, "tool_input": {**tool_input, key: str(cwd / fp)}}
 
 
 def main() -> int:
@@ -2078,16 +2607,182 @@ def _t_shell_allowed(bs) -> None:
             assert _sh(cmd, root)[0] == 2, cmd
 
 
+def _t_shell_heredoc_s1(bs) -> None:
+    """S1 : heredoc mal reconnu -> la suite reste analysee ou la commande est refusee (fail-closed)."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        _shell_repo(bs, root)
+        for cmd in ('cat <<E"O"F\nx\nEOF\nrm -rf src', "cat <<'E'OF\nx\nEOF\nrm -rf src",
+                    "cat <<EOF.x\nhi\nEOF.x\nrm -rf src", 'echo "a\nb <<EOF"\nrm -rf src',
+                    "echo ${x:-<<EOF}\nrm -rf src", "a[1<<EOF]=2\nrm -rf src",
+                    "cat <<$X\nx\n$X\nrm -rf src", "cat <<\nrm -rf src", "cat <<EOF\nx\n EOF\nrm -rf src",
+                    "cat <<EOF\nx\n", 'cat <<EOF; echo "\nEOF\nrm -rf src\n"',
+                    "echo $'a\\'b'; rm -rf src", "cat <<EOF\nok\nEOF\nrm y",
+                    # quotes imbriquees dans une expansion entre "..." ; heredoc dans une
+                    # substitution fermee avant la fin de sa ligne (zsh execute la suite)
+                    'echo "$(echo "x <<EOF y")"\nrm -rf src\nEOF',
+                    'echo "${x:-"a <<EOF b"}"\nrm -rf src\nEOF',
+                    'echo "`echo "x <<EOF y"`"\nrm -rf src\nEOF',
+                    "echo `cat <<EOF`\nrm -rf src\nEOF", "echo $(cat <<EOF)\nrm -rf src\nEOF"):
+            assert _sh(cmd, root)[0] == 2, cmd
+        assert "rm" in _sh("cat <<EOF\nok\nEOF\nrm y", root)[1]
+        for cmd in ("cat <<EOF\nok\nEOF", "cat <<'EOF'\nrm -rf src > x\nEOF\necho done",
+                    "python3 - <<'PY'\nimport sys\nprint(1 > 0)\nPY", "cat <<-EOF\n\thi\n\tEOF",
+                    'cat << "END"\n$(rm x)\nEND', "cat <<EOF.x\nhi\nEOF.x", "x=$(cat <<EOF\nit's\nEOF\n)",
+                    'echo "$(git log -1 --format="%h")"', 'echo "${x:-"a"}" > /dev/null'):
+            assert _sh(cmd, root) == (0, ""), cmd
+
+
+def _t_shell_options_s2(bs) -> None:
+    """S2 : variantes d'options (blocs courts, abreviations GNU) et git en liste blanche."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        _shell_repo(bs, root)
+        for cmd in ("cp --target-directory=src /tmp/evil.cs", "cp -tsrc /tmp/evil.cs", "cp -vt src /tmp/a",
+                    "mv --target-directory=src /tmp/evil.cs", "mv --t=src /tmp/a", "ln -st src /tmp/a",
+                    "curl -sSLo src/a.cs http://x", "curl -osrc/a.cs http://x", "curl -sO http://x/a.cs",
+                    "curl -D src/h.txt http://x", "curl -c src/c http://x", "curl -K cfg http://x",
+                    "sed --in-pl s/a/b/ src/a.cs", "sed --i s/a/b/ f", "tar --extrac -f a.tar",
+                    "tar -C src --extract -f a.tar", "tar cf src/x.tar a", "tar -czf src/x.tgz a",
+                    "wget --spider -O src/a.cs http://x", "wget -e robots=off http://x",
+                    "git apply --stat --apply p.diff", "git apply --ap p.diff --stat", "git branch newb",
+                    "git branch --del x", "git tag v9", "git tag -d v1", "git checkout-index -a -f",
+                    "git read-tree -u --reset HEAD", "git fetch origin", "git -c alias.z='!rm -rf src' z",
+                    "git -c core.pager='rm -rf src' log", "git --exec-path=/tmp log", "git log --output=src/x",
+                    "git grep -O'rm -rf src' x", "git config --unse core.fsmonitor", "git remote add o u",
+                    "git reflog expire --all", "git symbolic-ref HEAD refs/heads/x", "git worktree lock w",
+                    "dotnet sln add x.csproj", "git ls-remote --upload-pack='touch /tmp/p' .",
+                    "GIT_EXTERNAL_DIFF=/tmp/x git diff", "env GIT_PAGER='rm -rf src' git log",
+                    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=/tmp/x git diff",
+                    "export GIT_EXTERNAL_DIFF=/tmp/x; git diff", "PAGER='rm x' git log",
+                    "sed --expression='s/a/b/w src/x' f", "sed -e's/a/b/w src/x' f"):
+            assert _sh(cmd, root)[0] == 2, cmd
+        for cmd in ("curl -s -o /dev/null -w '%{http_code}' http://x", "curl -sSL http://x", "wget -qO- http://x",
+                    "git branch --merged main", "git tag --contains HEAD", "git tag -n5", "git config get user.name",
+                    "git -c color.ui=never log", "git --no-pager log -5", "git remote show origin",
+                    "git reflog", "git symbolic-ref --short HEAD", "git cat-file -p HEAD", "git ls-tree HEAD",
+                    "git describe --tags", "git shortlog -sn", "git apply --stat p.diff", "sed -n 1p f",
+                    "GIT_PAGER=cat git log", "PAGER= git diff", "GIT_OPTIONAL_LOCKS=0 git status",
+                    "sed -e 's/a/b/' f"):
+            assert _sh(cmd, root) == (0, ""), cmd
+
+
+def _t_shell_masked_name_s3(bs) -> None:
+    """S3 : nom de commande masque (non litteral, prefixe/lanceur inconnu jusqu'ici) -> bloque."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        _shell_repo(bs, root)
+        for cmd in ("$'rm' -rf src", "x=1 $'\\x72m' -rf src", "$(echo rm) -rf src", '"$CMD" -rf src',
+                    "${R} -rf src", "r? -rf src", "{rm,-rf,src}", "noglob rm -rf src", "nocorrect rm -rf src",
+                    "setsid rm -rf src", "flock /tmp/l rm -rf src", "flock /tmp/l -c 'rm -rf src'",
+                    "ionice -c3 rm -rf src", "ionice -c 3 rm x", "busybox rm -rf src", "exec -a n rm -rf src",
+                    "env -S 'rm -rf src'", "env --s 'rm -rf src'", "chrt -f 10 rm x", "taskset -c 0 rm x", "- rm x", "coproc rm x",
+                    "timeout -s KILL 5 rm x", "sudo --user me rm x", "xargs --max-args 1 rm"):
+            assert _sh(cmd, root)[0] == 2, cmd
+        for cmd in ("[ -f x ] && echo y", "x=$(git rev-parse HEAD)", "nice -n 5 dotnet test"):
+            assert _sh(cmd, root) == (0, ""), cmd
+        assert _sh("$x = 1", root, tool="PowerShell") == (0, "")   # affectation PowerShell : pas un nom
+
+
+def _t_notebook_edit_s5(bs) -> None:
+    """S5 : NotebookEdit (`notebook_path`) soumis au guard comme Edit/Write ; hooks.json le branche."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        _shell_repo(bs, root, '{"allow":["src/**"]}')
+        ev = {"tool_name": "NotebookEdit", "agent_type": "claude",
+              "tool_input": {"notebook_path": str(root / "docs" / "n.ipynb"), "new_source": "x"}}
+        assert _decide(ev, root)[0] == 2
+        ev["tool_input"]["notebook_path"] = str(root / "src" / "n.ipynb")
+        assert _decide(ev, root) == (0, "")
+        assert _decide({**ev, "agent_type": "legion:reviewer"}, root)[0] == 2
+        sub = root / "src"
+        sub.mkdir()
+        moved = _anchor_relative_path({"tool_name": "NotebookEdit", "tool_input": {"notebook_path": "n.ipynb"}},
+                                      sub, root)
+        assert moved["tool_input"]["notebook_path"] == str(sub / "n.ipynb"), moved
+    hooks = json.loads((Path(__file__).resolve().parent / "hooks.json").read_text(encoding="utf-8"))
+    pre = [e["matcher"] for e in hooks["hooks"]["PreToolUse"]
+           if any("hooks/guard.py" in h["command"] for h in e["hooks"])]
+    assert any("NotebookEdit" in m.split("|") for m in pre), pre
+
+
+def _t_shell_false_blocks_b28(bs) -> None:
+    """B28 : arithmetique, `[[ a > b ]]`, `/dev/stderr` ne sont pas des redirections d'ecriture."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        _shell_repo(bs, root)
+        for cmd in ("echo $((2>1))", 'echo "$((2>1))"', "[[ a > b ]] && echo y", "if [[ $a < $b ]]; then echo x; fi",
+                    "(( n > 2 )) && echo big", "echo x >/dev/stderr", "echo x > /dev/stdout", "cmd 2>/dev/fd/1",
+                    "echo $((1 + 2))", "cmd >&2", "echo $(( $(git rev-list --count HEAD) + 1 ))"):
+            assert _sh(cmd, root) == (0, ""), cmd
+        for cmd in ("echo $(( $(rm -rf src) + 1 ))", "(( $(rm x) ))", "[[ $(rm x) ]]", "[[ a > b\nrm -rf src",
+                    "[[ a ]] > src/a", "echo $((2>1)) > src/a", "$((1)) x"):
+            assert _sh(cmd, root)[0] == 2, cmd
+
+
+def _t_relative_dotdot_b29(bs) -> None:
+    """B29 : un dossier `..config/` est DANS le repo ; seul `..` / `../` en sort."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        assert _relative(root, "..config/x.txt") == "..config/x.txt"
+        assert _relative(root, "../x.txt") is None and _relative(root, str(root.parent)) is None
+        _shell_repo(bs, root, '{"allow":["**"]}')
+        ev = {"tool_name": "Write", "agent_type": "claude", "tool_input": {"file_path": "..config/x.txt", "content": "x"}}
+        assert _decide(ev, root) == (0, "")
+
+
+def _t_shell_cd_b31(bs) -> None:
+    """B31 : apres `cd`, une cible relative est refusee (cwd du shell inconnu) ; absolue jugee normalement."""
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+        root = Path(d)
+        _shell_repo(bs, root)
+        tmp = out.replace("\\", "/")
+        for cmd in ("cd /tmp && echo x > .legion/battles/B/a.log", "cd src && echo x > ../.legion/battles/B/a.log",
+                    "cd /tmp; rm -rf x", "pushd /tmp; echo x > .legion/battles/B/a.log",
+                    "builtin cd /tmp; echo x > .legion/battles/B/a.log",
+                    "cd /tmp && echo $(echo hi > .legion/battles/B/a.log)", "cd /tmp\ntee x.log"):
+            assert _sh(cmd, root)[0] == 2, cmd
+        for cmd in ("cd src && ls", f"cd /tmp && echo x > {tmp}/a.log", "cd src && cat a > /dev/null",
+                    "echo x > .legion/battles/B/a.log; cd src"):
+            assert _sh(cmd, root) == (0, ""), cmd
+        assert _sh("Set-Location C:\\x; 'a' > .legion/battles/B/a.log", root, tool="PowerShell")[0] == 2
+
+
+def _t_shell_gate_commands(bs) -> None:
+    """Commandes reelles des gates Bash (agents lint / test-engineer / security, doctrine) : exit 0."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        _shell_repo(bs, root)
+        for cmd in (
+            "dotnet format --verify-no-changes",
+            "dotnet format src/App.csproj --include src/a.cs src/b.cs --verify-no-changes",
+            "dotnet format App.slnx --verify-no-changes 2>&1 | tail -20",
+            'dotnet build "/x/wt/src/App.csproj"', "dotnet build App.sln -c Release",
+            "dotnet test", "dotnet test tests/A.Tests.csproj --no-build",
+            "dotnet test 2>&1 | tee .legion/battles/B/test.log", "dotnet test > .legion/battles/B/t.log 2>&1",
+            'dotnet test --logger "trx;LogFileName=/tmp/x.trx"',
+            "dotnet list package --vulnerable --include-transitive", "dotnet list src/App.csproj package",
+            "git diff --name-only main...HEAD", 'git -C "/x/wt" cat-file -e abc123',
+            "git -C /x/wt merge-base --is-ancestor abc HEAD && echo yes", 'git -C "/x/wt" rev-parse HEAD',
+            "git log --oneline main..HEAD -- src/", "git show --stat HEAD", "git status --porcelain",
+            "git diff main...HEAD -- src/a.cs", "git log -p -S 'DROP TABLE' -- src",
+            'grep -rn "TODO" src | head', "find . -name '*.csproj' -not -path '*/obj/*'", "ls -la src",
+            "wc -l src/a.cs", "if [ -f x.sln ]; then dotnet build x.sln; fi",
+            "jq . .legion/battles/B/battle.json", 'git -C "$ROOT" log',
+        ):
+            assert _sh(cmd, root) == (0, ""), cmd
+
+
 def _t_shell_pure() -> None:
     """Fonctions pures : heredocs, decoupage, cibles."""
-    assert _strip_heredocs("cat <<'E'\nx > y\nE\nls") == "cat <<'E'\nls"
-    assert _strip_heredocs("cat <<E\nx\nE") == "cat <<E"
+    assert _strip_heredocs("cat <<'E'\nx > y\nE\nls") == "cat <<<''\nls"
+    assert _strip_heredocs("cat <<E\nx\nE") == "cat <<<''"
     assert _strip_heredocs("echo '<<X'\nrm x\nX") == "echo '<<X'\nrm x\nX"  # << quote : pas un heredoc
-    assert _strip_heredocs("cat <<A <<B\n1\nA\n2\nB\nls") == "cat <<A <<B\nls"
-    assert _strip_heredocs("cat <<E\n$(rm x)\nE") == "cat <<E\n$(rm x)"     # non quote : reinjecte
-    assert _strip_heredocs("cat <<'E'\n$(rm x)\nE") == "cat <<'E'"           # quote : litteral
-    assert _strip_heredocs("cat <<\\E\n$(rm x)\nE") == "cat <<\\E"
-    assert _strip_heredocs("cat <<E\n\\$(rm x)\nE") == "cat <<E"            # `\$` litteral
+    assert _strip_heredocs("cat <<A <<B\n1\nA\n2\nB\nls") == "cat <<<'' <<<''\nls"
+    assert _strip_heredocs("cat <<E\n$(rm x)\nE") == "cat <<<''\n: $(rm x)"   # non quote : reinjecte
+    assert _strip_heredocs("cat <<'E'\n$(rm x)\nE") == "cat <<<''"           # quote : litteral
+    assert _strip_heredocs("cat <<\\E\n$(rm x)\nE") == "cat <<<''"
+    assert _strip_heredocs("cat <<E\n\\$(rm x)\nE") == "cat <<<''"            # `\$` litteral
     assert _find_heredocs("echo $((1<<X))") == [] and _find_heredocs("(( a << 2 ))") == []
     assert _find_heredocs("cat <<E") == [("E", False, False)]
     assert _find_heredocs("cat <<-'E'") == [("E", True, True)]
@@ -2869,6 +3564,14 @@ def _self_test() -> int:
     _t_shell_blocked(battle_state)
     _t_shell_allowed(battle_state)
     _t_shell_routing(battle_state)
+    _t_shell_heredoc_s1(battle_state)
+    _t_shell_options_s2(battle_state)
+    _t_shell_masked_name_s3(battle_state)
+    _t_notebook_edit_s5(battle_state)
+    _t_shell_false_blocks_b28(battle_state)
+    _t_relative_dotdot_b29(battle_state)
+    _t_shell_cd_b31(battle_state)
+    _t_shell_gate_commands(battle_state)
     _t_guard_wt_subprocess(battle_state)
     _t_hooks_from_subdir(battle_state)
     _t_guard_wt_standard(battle_state)
