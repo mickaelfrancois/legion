@@ -50,7 +50,9 @@ Cœur pur :
 - `check_transition(battle, phase, status, verdict, fails, round_, threads) -> (ok, reason)` ;
 - `apply_transition(..., now_iso=None) -> battle` (copie ; lève `ValueError` si la transition est refusée) ;
   `plan in_progress` (re-plan, GH#93) invalide d'office la cascade `done`/`blocked`/`in_progress` (raison `replan`,
-  un seul événement dans `run.invalidations` ; rien si la cascade est déjà `pending`) ;
+  un seul événement dans `run.invalidations` ; rien si la cascade est déjà `pending`) ; `plan blocked`
+  (verdict revise/reject) fait de même et remet aussi `approved_at` à `null` (audit 2026-12-01) ;
+  `build in_progress` invalide la cascade `done`/`blocked` (raison `rebuild`, audit 2026-12-01) ;
 - `approve_plan(battle, now_iso) -> (ok, reason, battle)` ;
 - `bump_autocorrect(battle, phase, fails, keep_fails=False, now_iso=None) -> (decision, reason, battle, detail)`,
   decision ∈ `continue | escalate | refuse` ; sur `continue`, invalide d'office la cascade
@@ -67,7 +69,8 @@ Cœur pur :
 - `fail_identity(item) -> str`, `normalize(battle)`, `validate(battle) -> (errors, warnings)`,
   `derive_required_phases(battle)` ;
 - `cascade_missing(battle) -> [{phase, status}]` (#88) : phases requises non `done`, dans l'ordre
-  de `required_gates` (phase absente : statut `absente`) ; `deliver` et `address done` l'exigent
+  de `required_gates` (phase absente : statut `absente` ; phase `done` dont `covers` ne couvre pas
+  toutes les slices `done` : clé `uncovered`) ; `deliver` et `address done` l'exigent
   vide (sortie `check-cascade`) ; `deliver` exige en plus `build` done, quel que soit le profil (#114) ;
 - `build` (`in_progress`, `done` et `blocked`) exige un plan `done`/`accept*` approuvé (#86) ;
   la cascade (`in_progress`/`done`) exige aussi ce plan approuvé, ou la voie legacy (GH#97) ;
@@ -117,8 +120,18 @@ pour `init`/`activate` (GH#128) — sinon cette racine, ou le cwd hors dépôt) 
     python battle_state.py next-slice                  # lecture seule (ni écriture ni synchro)
     python battle_state.py check-cascade               # lecture seule ; exit 2 = cascade incomplète
     python battle_state.py merge-reports               # écrit build-report.md ; exit 2 = rapport manquant
-    python battle_state.py activate <id>
+    python battle_state.py activate <id>             # refusé sur une battle abandonnée ou close
+    python battle_state.py abort [--reason R]        # GH#75 ; ensuite seuls validate et
+                                                     # session-status passent
+    python battle_state.py session-status            # lecture seule (GH#170) ; exit 2 si introuvable
+    python battle_state.py touch-files --files f…    # GH#115 : security d'office si fichier sensible
     python battle_state.py --self-test   # tests hermétiques, sort 0 offline
+
+`--battle ""` (vide ou blanc) est refusé, jamais remplacé par le pointeur. Les mutations
+prennent un verrou exclusif (`<battle>/.battle.lock`, verrou OS) entre lecture et écriture de
+`battle.json`. Une battle close (`reflect` done) refuse `transition`, `set-guard` et `activate`
+(`close` reste idempotent). `set-meta --required-gates` ne peut plus retirer de gate une fois
+`build` sorti de `pending` (ajout seul) et conserve `security` ajoutée d'office.
 
 Bloc optionnel `worktree` (GH#152) : `{path, branch, base, created_at}`, écrit par `set-meta
 --worktree-path/--worktree-branch/--worktree-base` (les trois ensemble ou aucun). `path` doit être
@@ -269,7 +282,13 @@ def battle_doc(root, part: str | None = None) -> str:
 
 
 # Commandes encore permises sur une battle abandonnée (GH#75) : lecture de diagnostic seule.
+# `session-status` ne lit pas `battle.json` pour cette règle : il passe aussi (listé pour le message).
 ABORT_ALLOWED: tuple[str, ...] = ("validate",)
+# Commandes refusées sur une battle close (`reflect` done, audit 2026-12-01 B9). `touch-files`
+# a son propre refus ; `close` reste idempotent.
+CLOSED_REFUSED: tuple[str, ...] = ("transition", "set-guard", "activate")
+# Sous-commandes qui n'écrivent pas `battle.json` : pas de verrou (B4).
+_READ_ONLY_CMDS: tuple[str, ...] = ("validate", "next-slice", "check-cascade", "merge-reports")
 
 # Motif des identifiants (battle et slice) : liste blanche, aucun séparateur de chemin.
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
@@ -342,13 +361,34 @@ def derive_required_phases(battle: dict) -> list[str]:
 
 def cascade_missing(battle: dict) -> list[dict]:
     """Phases requises (`derive_required_phases`) qui ne sont pas `done`, dans l'ordre de
-    `required_gates`, sous la forme {phase, status} (phase absente : statut "absente"). Pur."""
+    `required_gates`, sous la forme {phase, status} (phase absente : statut "absente"). Pur.
+
+    Audit 2026-12-01 (B1) : une phase `done` dont `covers` est une liste qui n'inclut pas
+    toutes les slices `done` compte aussi comme manquante (statut `done`, clé `uncovered` =
+    ids non couverts) : son verdict a été rendu avant l'ajout ou la reconstruction de ces
+    slices. `covers` absent ou `null` (BUILD agrégé, battle legacy) : inchangé."""
     out: list[dict] = []
+    done_ids = [i for i in _done_ids(battle) if isinstance(i, str)]
     for p in derive_required_phases(battle):
-        st = _phase_entry(battle, p).get("status", "absente")
+        entry = _phase_entry(battle, p)
+        st = entry.get("status", "absente")
         if st != "done":
             out.append({"phase": p, "status": st})
+            continue
+        covers = entry.get("covers")
+        if isinstance(covers, list):
+            uncovered = [i for i in done_ids if i not in covers]
+            if uncovered:
+                out.append({"phase": p, "status": st, "uncovered": uncovered})
     return out
+
+
+def _missing_label(m: dict) -> str:
+    """Libellé d'une entrée de `cascade_missing` pour les messages de refus."""
+    if m.get("uncovered"):
+        return (f"{m['phase']} (verdict ne couvrant pas les slices : "
+                f"{', '.join(m['uncovered'])})")
+    return f"{m['phase']} ({m['status']})"
 
 
 def fail_identity(item) -> str:
@@ -385,7 +425,8 @@ def is_aborted(battle) -> bool:
     return isinstance(battle, dict) and battle.get("aborted") is not None
 
 
-_ABORTED_REASON = "battle abandonnée : plus aucune transition (seul `validate` passe)"
+_ABORTED_REASON = ("battle abandonnée : plus aucune transition "
+                   "(seuls `validate` et `session-status` passent)")
 
 
 def aborted_refusal(battle, cmd: str) -> str | None:
@@ -393,6 +434,22 @@ def aborted_refusal(battle, cmd: str) -> str | None:
     sinon None. Pur."""
     if is_aborted(battle) and cmd not in ABORT_ALLOWED:
         return f"{_ABORTED_REASON} ; commande refusée : {cmd}"
+    return None
+
+
+def is_closed(battle) -> bool:
+    """Vrai si la battle est close (`reflect` done). Pur."""
+    return isinstance(battle, dict) and _status(battle, "reflect") == "done"
+
+
+_CLOSED_REASON = "battle close (reflect done) : plus aucune transition"
+
+
+def closed_refusal(battle, cmd: str) -> str | None:
+    """Raison du refus si la battle est close et que `cmd` est dans `CLOSED_REFUSED`, sinon None.
+    Pur. `close` reste idempotent ; lectures, `set-delivery` (suivi de PR) et `set-meta` passent."""
+    if is_closed(battle) and cmd in CLOSED_REFUSED:
+        return f"{_CLOSED_REASON} ; commande refusée : {cmd}"
     return None
 
 
@@ -413,6 +470,8 @@ def check_transition(battle: dict, phase: str, status: str, verdict: str | None 
     """Précondition d'une transition de phase. Pur. Retourne (ok, raison du refus)."""
     if is_aborted(battle):
         return False, _ABORTED_REASON
+    if is_closed(battle):   # audit 2026-12-01 (B9)
+        return False, _CLOSED_REASON
     if phase not in PHASES:
         return False, f"phase inconnue : {phase!r}"
     if status not in STATUSES:
@@ -477,6 +536,8 @@ def check_transition(battle: dict, phase: str, status: str, verdict: str | None 
             return False, f"deliver exige build done (statut : {_status(battle, 'build')})"
         missing = cascade_missing(battle)
         if missing:
+            if missing[0].get("uncovered"):
+                return False, f"deliver exige un verdict à jour : {_missing_label(missing[0])}"
             return False, f"deliver exige la phase {missing[0]['phase']} done (statut : {missing[0]['status']})"
     elif phase == "address":
         delivery = battle.get("delivery")
@@ -485,6 +546,8 @@ def check_transition(battle: dict, phase: str, status: str, verdict: str | None 
         if status == "done":  # #88 : ne pas clore un fil ADDRESS sur une cascade à rejouer
             missing = cascade_missing(battle)
             if missing:
+                if missing[0].get("uncovered"):
+                    return False, f"address done exige un verdict à jour : {_missing_label(missing[0])}"
                 return False, (f"address done exige la phase {missing[0]['phase']} done "
                                f"(statut : {missing[0]['status']})")
     return True, ""
@@ -514,9 +577,16 @@ def apply_transition(battle: dict, phase: str, status: str, verdict: str | None 
             entry["covers"] = None  # covers suit verdict
     if verdict is not None and phase in CASCADE_PHASES and _slices(battle):
         entry["covers"] = _done_ids(battle)
-    if phase == "plan" and status == "in_progress":
+    if phase == "plan" and status in ("in_progress", "blocked"):
+        # Audit 2026-12-01 (B3) : `plan blocked` (verdict revise/reject) rend aussi l'approbation
+        # caduque ; sinon `plan done` suivant réutilisait l'ancienne approbation.
         entry["approved_at"] = None  # clé présente à null : nouvelle approbation requise, pas de legacy
         _invalidate_cascade(out, "replan", now_iso)  # les verdicts rendus sur l'ancien plan sont caducs
+    if phase == "build" and status == "in_progress":
+        # Audit 2026-12-01 (B1) : relancer le BUILD rend caducs les verdicts de cascade rendus
+        # (`done`/`blocked`, raison `rebuild`). No-op sur les chemins documentés (premier BUILD,
+        # relance après un `continue` de bump-autocorrect qui a déjà invalidé).
+        _invalidate_cascade(out, "rebuild", now_iso)
     if _is_accept(verdict) and ("fails" in entry or phase == "plan"):
         entry["fails"] = []
     if fails is not None:
@@ -1676,6 +1746,9 @@ def _pick_state_root(cwd: Path, git_dir: str, common_dir: str, main_has_battle: 
     principal porte une battle active (`main_has_battle`) : alors `common_dir.parent`.
     `git_dir == common_dir` (dépôt principal, sous-dossier, sous-module) et un `common_dir` qui
     n'est pas nommé `.git` (worktree d'un dépôt bare) donnent `cwd`.
+    Conséquence (S4) : un cwd dans un sous-module ou un `git init` imbriqué a sa propre racine
+    d'état et ne voit pas la battle du dépôt parent ; `guard.py` compense en rejouant sa décision
+    avec `resolve_target_roots` (racines dérivées du chemin cible).
     """
     def _abs(raw: str) -> Path:
         p = Path(raw)
@@ -1744,18 +1817,62 @@ def resolve_state_root(cwd: Path) -> Path:
     Part de la racine du dépôt ou du worktree contenant `cwd` (`_repo_toplevel`, GH#154 : un
     sous-dossier donne sa racine ; `cwd` si inconnue). Dans un worktree lié (`git rev-parse --git-dir --git-common-dir` : deux dossiers distincts),
     renvoie le dépôt principal s'il a une battle active (pointeur, ou liaison de session vivante
-    dans `.legion/sessions/`, GH#170), sinon la racine ci-dessus. Chemin
+    dans `.legion/sessions/`, GH#170) ou si ce worktree est celui d'une battle vivante du dépôt
+    principal (`worktree_battle_of`, audit 2026-12-01 B5 : pointeur vidé par une autre battle),
+    sinon la racine ci-dessus. Chemin
     rapide sans sous-processus quand `cwd/.git` est un dossier. Toute erreur (git absent, délai, code != 0,
     sortie incomplète) renvoie `cwd` tel quel. L'environnement git hérité est nettoyé.
     """
     try:
         base = _repo_toplevel(cwd) or Path(cwd)
         main = _linked_main_root(base)
-        if main is not None and (active_battle_id(main) is not None or _has_live_binding(main)):
+        if main is not None and (active_battle_id(main) is not None or _has_live_binding(main)
+                                 or worktree_battle_of(main, base) is not None):
             return main
         return base
     except Exception:  # noqa: BLE001 - contrat : jamais d'exception
         return Path(cwd) if isinstance(cwd, (str, os.PathLike)) else cwd
+
+
+_TARGET_WALK_MAX = 64
+
+
+def resolve_target_roots(path) -> tuple[Path, Path] | None:
+    """`(racine d'édition, racine d'état)` dérivées du **chemin cible** d'une écriture, ou `None`.
+
+    S4 (audit 2026-12-01) : depuis un cwd sans battle (dépôt imbriqué `git init`, sous-module, hors
+    dépôt), les racines dérivées du seul cwd ne voient pas la battle qui couvre la cible. On remonte
+    donc depuis le dossier parent de `realpath(path)` (qui peut ne pas exister) jusqu'à la racine
+    du système de fichiers (au plus `_TARGET_WALK_MAX` niveaux). À chaque dossier `a` qui porte un
+    `.git` (dossier ou fichier) ou un dossier `.legion/` : édition = `_repo_toplevel(a) or a`,
+    état = `resolve_state_root(édition)` — la même dérivation que le hook depuis son cwd (worktree
+    lié -> dépôt principal). La première racine d'état qui **porte une battle** (pointeur valide ou
+    liaison de session vivante) gagne ; un dépôt imbriqué sans battle n'arrête pas la remontée.
+    `path` doit être absolu (le cwd n'est jamais lu). Lecture seule, ne lève jamais : chemin
+    invalide (type, vide, relatif, octet nul), aucune battle trouvée ou erreur -> `None`.
+    """
+    try:
+        if not isinstance(path, (str, os.PathLike)):
+            return None
+        raw = os.fspath(path)
+        if not isinstance(raw, str) or not raw or "\x00" in raw or not os.path.isabs(raw):
+            return None
+        cur = Path(os.path.realpath(raw)).parent
+        seen: set[Path] = set()
+        for _ in range(_TARGET_WALK_MAX):
+            if (cur / ".git").exists() or (cur / ".legion").is_dir():
+                edit = _repo_toplevel(cur) or cur
+                if edit not in seen:
+                    seen.add(edit)
+                    state = resolve_state_root(edit)
+                    if active_battle_id(state) is not None or _has_live_binding(state):
+                        return edit, state
+            if cur.parent == cur:
+                return None
+            cur = cur.parent
+        return None
+    except Exception:  # noqa: BLE001 - contrat : jamais d'exception
+        return None
 
 
 def main_repo_root(cwd: Path) -> Path:
@@ -1804,14 +1921,112 @@ def _write_text_atomic(path: Path, text: str) -> None:
             f.write(text)
         os.chmod(tmp, mode)
         os.replace(tmp, path)
-    except OSError:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+    except BaseException:   # audit 2026-12-01 (B11) : UnicodeEncodeError (surrogate) & co.
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
         raise
 
 
 def _atomic_write(path: Path, data: dict) -> None:
     _write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+LOCK_NAME = ".battle.lock"
+_LOCK_TIMEOUT = 30.0
+
+
+def _os_lock(fh, timeout: float) -> "bool | None":
+    """Verrou exclusif OS sur `fh` : `True` pris, `False` délai dépassé, `None` verrou non
+    supporté (ni `fcntl` ni `msvcrt`, ou système de fichiers sans verrou). Le verrou est porté
+    par le descripteur : un processus qui plante le libère."""
+    import time  # noqa: PLC0415 - import paresseux voulu
+    deadline = time.monotonic() + timeout
+    try:
+        import fcntl  # noqa: PLC0415
+    except ImportError:
+        fcntl = None
+    if fcntl is not None:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
+            except OSError:   # ENOLCK / EOPNOTSUPP : pas de verrou sur ce système de fichiers
+                return None
+    try:
+        import msvcrt  # noqa: PLC0415
+    except ImportError:
+        return None
+    while True:
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+
+def _os_unlock(fh) -> None:
+    try:
+        import fcntl  # noqa: PLC0415
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return
+    except ImportError:
+        pass
+    except OSError:
+        return
+    try:
+        import msvcrt  # noqa: PLC0415
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except (ImportError, OSError):
+        pass
+
+
+class _battle_lock:
+    """Verrou exclusif d'une battle (audit 2026-12-01, B4) autour de `_load` -> `_save`, pour
+    que deux commandes concurrentes ne perdent pas de mise à jour. Fichier SÉPARÉ
+    `<battle>/.battle.lock` (jamais `battle.json` : `os.replace` en change l'inode), créé
+    seulement si `battle.json` existe (un id fantôme ne crée aucun dossier) et jamais supprimé
+    (supprimer un fichier de verrou partagé ouvre une course). Repli propre : verrou
+    impossible (ouverture refusée, OS sans verrou) => on continue sans, avec un warning ;
+    délai dépassé => refus. `__enter__` rend la liste des warnings."""
+
+    def __init__(self, bdir: Path, timeout: "float | None" = None):
+        self.bdir, self.fh = Path(bdir), None
+        self.timeout = _LOCK_TIMEOUT if timeout is None else timeout
+
+    def __enter__(self) -> list[str]:
+        if not (self.bdir / "battle.json").is_file():
+            return []
+        try:
+            self.fh = open(self.bdir / LOCK_NAME, "a+b")  # noqa: SIM115 - fermé dans __exit__
+        except OSError as exc:
+            return [f"verrou de battle indisponible ({type(exc).__name__}) : écriture sans verrou"]
+        got = _os_lock(self.fh, self.timeout)
+        if got is False:
+            self.fh.close()
+            self.fh = None
+            raise _Refuse(f"battle verrouillée par une autre commande (délai de "
+                          f"{self.timeout:g} s dépassé) : réessayer")
+        if got is None:
+            return ["verrou de battle non supporté sur ce système : écriture sans verrou"]
+        return []
+
+    def __exit__(self, *exc) -> bool:
+        if self.fh is not None:
+            _os_unlock(self.fh)
+            self.fh.close()
+            self.fh = None
+        return False
 
 
 def _load(battle_dir: Path) -> dict:
@@ -2055,7 +2270,8 @@ def _mutation(args, battle: dict, root: "Path | None" = None) -> tuple[dict, dic
         out = apply_transition(battle, args.phase, args.status, args.verdict, fails,
                                args.round_, threads, now_iso=_now_iso())
         extra = {"phase": args.phase, "status": args.status}
-        if args.phase == "plan" and args.status == "in_progress":
+        if (args.phase == "plan" and args.status in ("in_progress", "blocked")) \
+                or (args.phase == "build" and args.status == "in_progress"):
             before = (battle.get("run") or {}).get("invalidations") or []
             after = (out.get("run") or {}).get("invalidations") or []
             if len(after) > len(before):
@@ -2095,8 +2311,13 @@ def _mutation(args, battle: dict, root: "Path | None" = None) -> tuple[dict, dic
         entry = next(s for s in out["slices"] if s.get("id") == args.id)
         detail = {"slice": copy.deepcopy(entry), "slices_done": len(_done_ids(out)),
                   "slices_total": len(_slices(out))}
-        if args.status == "done" and args.files:
-            out, added = mark_security_auto(out, args.files, _now_iso())
+        if args.status == "done":
+            # Audit 2026-12-01 (B7) : `files` déjà enregistrés sur la slice (ex. passés à
+            # `slice … in_progress`) + ceux de cet appel (`update_slice` remplace la liste).
+            prior = next((s for s in _slices(battle) if s.get("id") == args.id), {}).get("files")
+            files = [f for f in (prior if isinstance(prior, list) else []) if isinstance(f, str)]
+            files += [f for f in (args.files or []) if f not in files]
+            out, added = mark_security_auto(out, files, _now_iso())
             if added:
                 detail["security_auto"] = copy.deepcopy(out["run"]["security_auto"])
                 detail["_warnings"] = [
@@ -2177,7 +2398,19 @@ def _mutation(args, battle: dict, root: "Path | None" = None) -> tuple[dict, dic
             bad = [g for g in args.required_gates if g not in GATES]
             if bad:
                 raise _Refuse(f"gate(s) inconnue(s) : {', '.join(bad)} (attendu : {', '.join(GATES)})")
-            out["required_gates"] = list(args.required_gates)
+            new_gates = list(args.required_gates)
+            current = _required_gates(battle)
+            # Audit 2026-12-01 (B8) : une fois le BUILD sorti de `pending`, on ne peut plus
+            # qu'ajouter des gates (réduire la cascade laisserait DELIVER passer sans elles).
+            removed = [g for g in current if g not in new_gates]
+            if removed and _status(battle, "build") != "pending":
+                raise _Refuse(f"set-meta : --required-gates ne peut plus retirer de gate une fois "
+                              f"build sorti de pending (statut : {_status(battle, 'build')}) ; "
+                              f"retirées : {', '.join(removed)}")
+            run = battle.get("run") if isinstance(battle.get("run"), dict) else {}
+            if run.get("security_auto") and "security" in current and "security" not in new_gates:
+                new_gates.append("security")   # ajoutée d'office par un fichier sensible : conservée
+            out["required_gates"] = new_gates
             touched.append("required_gates")
         stack = out.get("stack") if isinstance(out.get("stack"), dict) else {}
         for opt, key in (("stack_kind", "kind"), ("build_target", "build_target"),
@@ -2276,6 +2509,9 @@ def run_command(argv: list[str], upsert=None, fleet_dir=None, cwd=None) -> tuple
             raise _Refuse("usage invalide : sous-commande requise")
         root = _cli_root(args, Path(cwd) if cwd else Path.cwd())
         explicit = getattr(args, "battle", None)
+        if explicit is not None and not explicit.strip():
+            # Audit 2026-12-01 (B6) : `--battle ""` ne retombe jamais sur le pointeur.
+            raise _Refuse("usage invalide : --battle vide (id de battle attendu)")
         result: dict = {"ok": True}
         mutation_warnings: list[str] = []
 
@@ -2296,7 +2532,8 @@ def run_command(argv: list[str], upsert=None, fleet_dir=None, cwd=None) -> tuple
                           previous_active=previous)
         elif args.cmd == "activate":
             bdir = _battle_dir(root, args.id)
-            refusal = aborted_refusal(_load(bdir), "activate")
+            target = _load(bdir)
+            refusal = aborted_refusal(target, "activate") or closed_refusal(target, "activate")
             if refusal:
                 raise _Refuse(refusal)
             previous, taken = _pointer_taken(root, args.id)
@@ -2307,7 +2544,9 @@ def run_command(argv: list[str], upsert=None, fleet_dir=None, cwd=None) -> tuple
             bid = explicit or _read_pointer(root)
             if not bid:
                 raise _Refuse("aucune battle active (utiliser --battle <id> ou `activate`)")
-            _battle_dir(root, bid)
+            sbdir = _battle_dir(root, bid)
+            if not (sbdir / "battle.json").is_file():   # audit 2026-12-01 (B10)
+                raise _Refuse(f"battle introuvable : {sbdir / 'battle.json'}")
             mine = [d for _f, b, d in _list_bindings(root) if b == bid]
             stamps = sorted(str(d.get("bound_at")) for d in mine if isinstance(d, dict) and d.get("bound_at"))
             return 0, {"ok": True, "battle": bid, "bound": bool(mine), "keys": len(mine),
@@ -2317,6 +2556,25 @@ def run_command(argv: list[str], upsert=None, fleet_dir=None, cwd=None) -> tuple
             if not bid:
                 raise _Refuse("aucune battle active (utiliser --battle <id> ou `activate`)")
             bdir = _battle_dir(root, bid)
+            if args.cmd not in _READ_ONLY_CMDS:
+                # Audit 2026-12-01 (B4) : _load -> _mutation -> _save sous verrou exclusif
+                # (fichier `.battle.lock` séparé, verrou OS libéré par un plantage).
+                with _battle_lock(bdir) as lock_warnings:
+                    battle = _load(bdir)
+                    refusal = aborted_refusal(battle, args.cmd) or closed_refusal(battle, args.cmd)
+                    if refusal:
+                        raise _Refuse(refusal)
+                    new, extra = _mutation(args, battle, root)
+                    _save(bdir, new)
+                    mutation_warnings = lock_warnings + extra.pop("_warnings", [])
+                    result.update(battle=bid, **extra)
+                    if args.cmd in ("close", "abort"):
+                        result["unbound"] = unbind_battle(root, bid)
+                        if _read_pointer(root) == bid:
+                            _write_pointer(root, "")
+                            result["pointer_cleared"] = True
+                result["warnings"] = mutation_warnings + _sync_fleet(bdir, root, upsert, fleet_dir)
+                return 0, result
             battle = _load(bdir)
             refusal = aborted_refusal(battle, args.cmd)
             if refusal:
@@ -2334,20 +2592,12 @@ def run_command(argv: list[str], upsert=None, fleet_dir=None, cwd=None) -> tuple
                 if missing:
                     return 2, {"ok": False, "battle": bid,
                                "reason": "cascade incomplète : "
-                                         + ", ".join(f"{m['phase']} ({m['status']})" for m in missing),
+                                         + ", ".join(_missing_label(m) for m in missing),
                                "missing": missing}
                 return 0, {"ok": True, "battle": bid, "required": derive_required_phases(battle)}
             if args.cmd == "merge-reports":  # lit battle.json, écrit build-report.md, pas de synchro
                 return _merge_reports_cmd(bdir, bid, battle)
-            new, extra = _mutation(args, battle, root)
-            _save(bdir, new)
-            mutation_warnings = extra.pop("_warnings", [])
-            result.update(battle=bid, **extra)
-            if args.cmd in ("close", "abort"):
-                result["unbound"] = unbind_battle(root, bid)
-                if _read_pointer(root) == bid:
-                    _write_pointer(root, "")
-                    result["pointer_cleared"] = True
+            raise _Refuse(f"sous-commande inconnue : {args.cmd}")  # pragma: no cover
 
         result["warnings"] = mutation_warnings + _sync_fleet(bdir, root, upsert, fleet_dir)
         return 0, result
@@ -4924,7 +5174,8 @@ def _t_security_auto_slice() -> None:
         b = r.load()
         assert "security" not in b["required_gates"] and "security_auto" not in b["run"]
         r.ok("slice", "s2", "blocked", "--files", "src/Auth/X.cs")   # blocked : rien
-        r.ok("slice", "s2", "in_progress", "--files", "src/Auth/X.cs")
+        # B7 : les `files` enregistrés comptent au `done` ; ici remplacés par un fichier neutre
+        r.ok("slice", "s2", "in_progress", "--files", "src/b.py")
         r.ok("slice", "s2", "done")   # --files absent
         r.ok("slice", "s2", "done", "--files")   # --files vide
         assert "security" not in r.load()["required_gates"]
@@ -5704,11 +5955,56 @@ _SESSION_TESTS = (
 )
 
 
+def _t_resolve_target_roots() -> None:            # S4 : racines depuis la cible
+    def body(main, wt, wt_out):
+        env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_DROP}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def git(*args):
+            subprocess.run(["git", "-c", "init.defaultBranch=main", *args], env=env, check=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        main, wt, wt_out = _rp(main), _rp(wt), _rp(wt_out)
+        nested, sm = main / "vendor" / "sub", main / "vendor" / "sm"
+        nested.mkdir(parents=True)
+        git("init", str(nested))                                             # git init imbriqué
+        (main / ".git" / "modules").mkdir()
+        git("init", "--separate-git-dir", str(main / ".git" / "modules" / "sm"), str(sm))
+        assert (sm / ".git").is_file()                                       # sous-module simulé
+        # cible du dépôt principal (même inexistante) : racines du principal
+        assert resolve_target_roots(main / "docs" / "x.md") == (main, main)
+        assert resolve_target_roots(str(main / "a" / "b" / "c.md")) == (main, main)
+        # cible DANS un dépôt imbriqué / sous-module sans battle : la remontée continue
+        assert resolve_target_roots(nested / "x") == (main, main)
+        assert resolve_target_roots(sm / "deep" / "x") == (main, main)
+        # cible dans un worktree lié : édition = worktree, état = principal
+        assert resolve_target_roots(wt / "src" / "x") == (wt, main)
+        assert resolve_target_roots(wt_out / "docs" / "x") == (wt_out, main)
+        # dépôt imbriqué qui porte SA battle : la plus proche gagne
+        _write_pointer(nested, "N")
+        assert resolve_target_roots(nested / "x") == (nested, nested)
+        # liaison de session vivante sans pointeur : porte une battle
+        (main / ".legion" / "active-battle").write_text("", encoding="utf-8")
+        assert resolve_target_roots(main / "docs" / "x") is None
+        (main / ".legion" / "battles" / "S").mkdir(parents=True)
+        (main / ".legion" / "battles" / "S" / "battle.json").write_text("{}", encoding="utf-8")
+        bind_session(main, "sidS", "S")
+        assert resolve_target_roots(main / "docs" / "x") == (main, main)
+    _with_fixture("_t_resolve_target_roots", body)
+    with tempfile.TemporaryDirectory() as tmp:                               # hors dépôt, sans battle
+        d = _rp(tmp)
+        assert resolve_target_roots(d / "x") is None
+        (d / "plain" / ".legion").mkdir(parents=True)                         # `.legion/` hors git
+        _write_pointer(d / "plain", "P")
+        assert resolve_target_roots(d / "plain" / "z" / "x") == (d / "plain", d / "plain")
+    for bad in (None, 3, "", "rel/x", "/a\x00b", b"/x", Path("rel")):         # jamais d'exception
+        assert resolve_target_roots(bad) is None, bad
+
+
 _RESOLVE_ROOT_TESTS = (
     _t_worktree_battle_of, _t_resolve_root_fast_path, _t_resolve_root_subdir, _t_resolve_root_subdir_worktree,
     _t_resolve_root_worktree,
     _t_resolve_root_no_main_battle, _t_resolve_root_not_git, _t_resolve_root_git_failures,
-    _t_pick_state_root_pure, _t_resolve_root_ignores_git_dir_env,
+    _t_pick_state_root_pure, _t_resolve_root_ignores_git_dir_env, _t_resolve_target_roots,
 )
 
 
@@ -5947,9 +6243,264 @@ _CLI_ROOT_TESTS = (
 )
 
 
+# --- Audit 2026-12-01 : un test par correctif (B1..B12) -----------------------------------
+
+def _audit_to_build(r, bid="b1", slices=("s1",)):
+    """Battle `bid` avec plan accepté et approuvé, slices déclarées, build in_progress."""
+    r.init(bid)
+    r.ok("transition", "think", "done", "--battle", bid)
+    r.ok("transition", "plan", "in_progress", "--battle", bid)
+    r.ok("transition", "plan", "done", "--verdict", "accept", "--battle", bid)
+    if slices:
+        r.ok("set-slices", "--replace", *slices, "--battle", bid)
+    r.ok("approve-plan", "--battle", bid)
+    r.ok("transition", "build", "in_progress", "--battle", bid)
+
+
+def _t_audit_b1_covers_partial() -> None:
+    """B1 : une gate `done` dont `covers` n'inclut pas toutes les slices `done` est manquante."""
+    with _Repo() as r:
+        _audit_to_build(r)
+        r.ok("slice", "s1", "done")
+        r.ok("transition", "build", "done")
+        for ph in ("lint", "review", "test"):
+            r.ok("transition", ph, "in_progress")
+            r.ok("transition", ph, "done", "--verdict", "accept")
+        r.ok("check-cascade")
+        res = r.ok("transition", "build", "in_progress")   # relance du build : cascade caduque
+        assert res.get("invalidated") == ["lint", "review", "test"], res
+        b = r.load()
+        assert all(b["phases"][p]["status"] == "pending" for p in ("lint", "review", "test"))
+        assert b["run"]["invalidations"][-1]["reason"] == "rebuild"
+        r.ok("set-slices", "s1", "s2")
+        r.ok("slice", "s1", "in_progress")
+        r.ok("slice", "s1", "done")
+        r.ok("slice", "s2", "done", "--files", "src/new.py")
+        r.ok("transition", "build", "done")
+        code, res = r.run("check-cascade")
+        assert code == 2 and res["missing"][0] == {"phase": "lint", "status": "pending"}, res
+        assert "lint" in r.refused("transition", "deliver", "in_progress")
+        res = r.ok("transition", "build", "in_progress")   # cascade déjà pending : aucun événement
+        assert "invalidated" not in res, res
+        r.ok("transition", "build", "done")
+        for ph in ("lint", "review", "test"):          # rejeu de la cascade : couvre s1, s2
+            r.ok("transition", ph, "in_progress")
+            r.ok("transition", ph, "done", "--verdict", "accept")
+        r.ok("check-cascade")
+        r.ok("transition", "deliver", "in_progress")
+    # cœur pur : covers absent/null (BUILD agrégé, legacy) inchangé ; covers complet ok
+    b = _fx({"plan": ("done", "accept"), "build": "done", "lint": ("done", "accept"),
+             "review": ("done", "accept"), "test": ("done", "accept")})
+    assert cascade_missing(b) == []
+    b["slices"] = [{"id": "s1", "status": "done"}, {"id": "s2", "status": "done"}]
+    assert cascade_missing(b) == []                     # covers absent
+    for p in ("lint", "review", "test"):
+        b["phases"][p]["covers"] = ["s1", "s2"]
+    assert cascade_missing(b) == []
+    b["phases"]["review"]["covers"] = ["s1"]
+    assert cascade_missing(b) == [{"phase": "review", "status": "done", "uncovered": ["s2"]}]
+
+
+def _t_audit_b3_plan_blocked_clears_approval() -> None:
+    """B3 : `plan blocked` remet `approved_at` à null et invalide la cascade rendue."""
+    with _Repo() as r:
+        _audit_to_build(r, slices=())
+        r.ok("transition", "build", "done")
+        r.ok("transition", "lint", "in_progress")
+        r.ok("transition", "lint", "done", "--verdict", "accept")
+        res = r.ok("transition", "plan", "blocked", "--verdict", "revise")
+        assert res.get("invalidated") == ["lint"], res
+        b = r.load()
+        assert "approved_at" in b["phases"]["plan"] and b["phases"]["plan"]["approved_at"] is None
+        assert b["phases"]["lint"]["status"] == "pending"
+        r.ok("transition", "plan", "done", "--verdict", "accept")
+        assert "non approuvé" in r.refused("transition", "build", "in_progress")
+        assert "non approuvé" in r.refused("transition", "lint", "in_progress")
+        r.ok("approve-plan")
+        r.ok("transition", "build", "in_progress")
+
+
+def _t_audit_b4_lock() -> None:
+    """B4 : 8 `slice sN done` parallèles (vrais processus) ne perdent aucune mise à jour ;
+    verrou sur un fichier séparé ; délai dépassé => refus propre."""
+    global _LOCK_TIMEOUT
+    ids = [f"s{i}" for i in range(1, 9)]
+    with _Repo() as r:
+        _audit_to_build(r, slices=ids)
+        env = {**os.environ, "LEGION_FLEET": str(r.fleet)}
+        procs = [subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--repo",
+                                   str(r.root), "slice", sid, "done", "--battle", "b1"],
+                                  env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL) for sid in ids]
+        codes = [p.wait(timeout=120) for p in procs]
+        assert codes == [0] * 8, codes
+        b = r.load()
+        assert [s["status"] for s in b["slices"]] == ["done"] * 8, b["slices"]
+        bdir = r.path().parent
+        assert (bdir / LOCK_NAME).is_file() and LOCK_NAME != "battle.json"
+        assert not list(bdir.glob("*.tmp"))
+        # id fantôme : aucun dossier créé par le verrou
+        r.refused("set-guard", "--careful", "on", "--battle", "ghost")
+        assert not (r.root / ".legion" / "battles" / "ghost").exists()
+        try:
+            import fcntl  # noqa: PLC0415
+        except ImportError:
+            return
+        saved = _LOCK_TIMEOUT
+        with open(bdir / LOCK_NAME, "a+b") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            _LOCK_TIMEOUT = 0.2
+            try:
+                assert "verrouillée" in r.refused("set-guard", "--careful", "on")
+                r.ok("validate")                       # lecture : pas de verrou
+            finally:
+                _LOCK_TIMEOUT = saved
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        r.ok("set-guard", "--careful", "on")
+
+
+def _t_audit_b5_resolve_root_worktree_battle() -> None:
+    """B5 : pointeur vidé, aucune liaison : un worktree lié qui est celui d'une battle vivante
+    du dépôt principal résout vers le dépôt principal (vrai `git worktree add`)."""
+    def body(main, wt, wt_out):
+        (main / ".legion" / "active-battle").write_text("", encoding="utf-8")
+        assert resolve_state_root(wt) == wt                       # pas encore de battle w1
+        bdir = main / ".legion" / "battles" / "w1"
+        bdir.mkdir(parents=True)
+        data = {"id": "w1", "phases": {"reflect": {"status": "pending"}},
+                "worktree": {"path": str(main / ".claude" / "worktrees" / "w1")}}
+        (bdir / "battle.json").write_text(json.dumps(data), encoding="utf-8")
+        assert _rp(resolve_state_root(wt)) == _rp(main)
+        assert resolve_state_root(wt_out) == wt_out               # hors arbre : inchangé
+        code, res = run_command(["validate", "--battle", "w1"], cwd=wt)
+        assert res.get("battle") == "w1" and "errors" in res, res    # trouvée (pas « introuvable »)
+        data["phases"]["reflect"]["status"] = "done"             # battle close : critère muet
+        (bdir / "battle.json").write_text(json.dumps(data), encoding="utf-8")
+        assert resolve_state_root(wt) == wt
+        (bdir / "battle.json").write_text("{pas du json", encoding="utf-8")
+        assert resolve_state_root(wt) == wt                       # jamais d'exception
+    _with_fixture("_t_audit_b5_resolve_root_worktree_battle", body)
+
+
+def _t_audit_b6_empty_battle_refused() -> None:
+    """B6 : `--battle ""` (ou blanc) est refusé, sans retomber sur le pointeur."""
+    with _Repo() as r:
+        r.init()
+        for argv in (("set-guard", "--careful", "on"), ("session-status",), ("validate",)):
+            for empty in ("", "  "):
+                assert "--battle vide" in r.refused(*argv, "--battle", empty), argv
+        assert r.load()["guard"]["careful"] is False
+
+
+def _t_audit_b7_security_from_recorded_files() -> None:
+    """B7 : `slice … done` sans --files tient compte des `files` déjà enregistrés."""
+    with _Repo() as r:
+        _audit_to_build(r)
+        r.ok("slice", "s1", "in_progress", "--files", "src/Auth/TokenService.cs")
+        res = r.ok("slice", "s1", "done")
+        b = r.load()
+        assert b["required_gates"][-1] == "security", b["required_gates"]
+        assert b["run"]["security_auto"]["files"] == ["src/Auth/TokenService.cs"]
+        assert res["security_auto"] == b["run"]["security_auto"]
+
+
+def _t_audit_b8_required_gates_bounded() -> None:
+    """B8 : `set-meta --required-gates` ne retire plus de gate une fois build sorti de pending ;
+    `security` ajoutée d'office est conservée."""
+    with _Repo() as r:
+        r.init()
+        r.ok("touch-files", "--files", "src/Auth/Login.cs")       # security d'office (pending)
+        r.ok("set-meta", "--profile", "hotfix", "--required-gates", "lint", "reviewer",
+             "test-engineer")                                      # réduction permise en pending
+        assert r.load()["required_gates"] == ["lint", "reviewer", "test-engineer", "security"]
+    with _Repo() as r:
+        _audit_to_build(r, slices=())
+        r.ok("transition", "build", "done")
+        before = r.load()["required_gates"]
+        reason = r.refused("set-meta", "--required-gates", "pr-triage")
+        assert "retirer" in reason and "lint" in reason, reason
+        assert r.load()["required_gates"] == before
+        r.ok("set-meta", "--required-gates", *before, "security")   # ajout seul : permis
+        assert r.load()["required_gates"] == before + ["security"]
+        r.refused("transition", "deliver", "in_progress")
+
+
+def _t_audit_b9_closed_battle_frozen() -> None:
+    """B9 : battle close => transition / set-guard / activate refusés ; `close` idempotent."""
+    with _Repo() as r:
+        r.init("c1")
+        r.ok("close", "--battle", "c1")
+        assert "close" in r.refused("transition", "think", "done", "--battle", "c1")
+        assert "close" in r.refused("set-guard", "--allow", "x/**", "--battle", "c1")
+        assert "close" in r.refused("activate", "c1")
+        assert (r.root / ".legion" / "active-battle").read_text(encoding="utf-8") == ""
+        r.ok("close", "--battle", "c1")                         # idempotent
+        r.ok("validate", "--battle", "c1")
+        b = r.load("c1")
+        assert b["phases"]["think"]["status"] == "in_progress" and b["guard"]["allow"] == []
+    ok, why = check_transition(_fx({"think": "done", "reflect": "done"}), "plan", "in_progress")
+    assert not ok and "close" in why, why
+
+
+def _t_audit_b10_session_status_ghost() -> None:
+    """B10 : `session-status` sur une battle inexistante : « battle introuvable », exit 2."""
+    with _Repo() as r:
+        r.init()
+        code, res = r.run("session-status", "--battle", "ghost")
+        assert code == 2 and res["ok"] is False and "introuvable" in res["reason"], res
+        r.ok("session-status", "--battle", "b1")
+
+
+def _t_audit_b11_atomic_write_cleanup() -> None:
+    """B11 : une exception non OSError (surrogate isolé) ne laisse aucun .tmp."""
+    lone = chr(0xD800)   # construit à l'exécution
+    with tempfile.TemporaryDirectory() as td:
+        target = Path(td) / "x.json"
+        try:
+            _atomic_write(target, {"k": lone})
+        except UnicodeEncodeError:
+            pass
+        else:
+            raise AssertionError("UnicodeEncodeError attendue")
+        assert not target.exists() and not list(Path(td).iterdir())
+    with _Repo() as r:
+        r.init()
+        r.ok("transition", "think", "done")
+        r.ok("transition", "plan", "in_progress")
+        r.refused("transition", "plan", "blocked", "--fails", json.dumps([lone]))
+        bdir = r.path().parent
+        assert not list(bdir.glob("*.tmp")), list(bdir.iterdir())
+        r.ok("validate")
+
+
+def _t_audit_b12_usage_doc() -> None:
+    """B12 : le bloc « Usage » du docstring cite toutes les sous-commandes ; le message
+    d'abandon cite `session-status`, qui passe bien sur une battle abandonnée."""
+    doc = __doc__ or ""
+    usage = doc[doc.index("Usage (options globales"):doc.index("Bloc optionnel `worktree`")]
+    for cmd in SUBCOMMANDS:
+        assert re.search(rf"battle_state\.py[^\n]*\b{re.escape(cmd)}\b", usage), cmd
+    assert "session-status" in _ABORTED_REASON
+    with _Repo() as r:
+        r.init()
+        r.ok("abort")
+        r.ok("session-status", "--battle", "b1")
+        assert "session-status" in r.refused("set-guard", "--careful", "on", "--battle", "b1")
+
+
+_AUDIT_TESTS = (
+    _t_audit_b1_covers_partial, _t_audit_b3_plan_blocked_clears_approval, _t_audit_b4_lock,
+    _t_audit_b5_resolve_root_worktree_battle, _t_audit_b6_empty_battle_refused,
+    _t_audit_b7_security_from_recorded_files, _t_audit_b8_required_gates_bounded,
+    _t_audit_b9_closed_battle_frozen, _t_audit_b10_session_status_ghost,
+    _t_audit_b11_atomic_write_cleanup, _t_audit_b12_usage_doc,
+)
+
+
 def _self_test() -> int:
     failed = 0
-    tests = _CORE_TESTS + _INTEGRATION_TESTS + _RESOLVE_ROOT_TESTS + _CLI_ROOT_TESTS + _SESSION_TESTS
+    tests = (_CORE_TESTS + _INTEGRATION_TESTS + _RESOLVE_ROOT_TESTS + _CLI_ROOT_TESTS
+             + _SESSION_TESTS + _AUDIT_TESTS)
     for fn in tests:
         try:
             fn()

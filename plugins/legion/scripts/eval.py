@@ -12,7 +12,9 @@ crasher (un `repo_path` d'une autre machine, un JSON purgé/malformé ne doit pa
 
 Le script **lit** les artefacts legion sans jamais les écrire (spec : aucune modif des
 gates/schémas). Contrat de données confirmé sur artefacts réels :
-- **Shard** (`$LEGION_FLEET`, défaut `~/.claude/legion/fleet.d/*.json`, un par battle) :
+- **Shard** (`<base>/fleet.d/*.json`, un par battle ; base = `~/.claude/legion` ou celle
+  que fixe `$LEGION_FLEET` selon `fleet_paths.py` ; un motif glob explicite y est encore
+  accepté tel quel) :
   `id, repo, repo_path, status, phase, profile, battle_status` + (si `usage.jsonl` présent)
   `tokens_total`. `tokens_total` **peut manquer** → toujours `.get`, ne compter dans la
   moyenne coût que les shards qui le portent. `battle_status == "aborted"` marque une battle
@@ -57,6 +59,7 @@ from pathlib import Path
 # parenthèses, table figée — aucune dépendance de l'agrégation à cette table).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from battle_state import GATE_PHASE, VERDICT_PHASES, is_aborted  # noqa: E402
+import fleet_paths  # noqa: E402 - regle unique LEGION_FLEET
 
 GATE_PHASES: tuple[str, ...] = VERDICT_PHASES
 _GATE_LABEL = {
@@ -202,10 +205,9 @@ def _read_json(path: str) -> object | None:
 
 
 def _resolve_glob() -> str:
-    """Motif des shards : `$LEGION_FLEET` sinon `~/.claude/legion/fleet.d/*.json`."""
-    return os.environ.get("LEGION_FLEET") or str(
-        Path.home() / ".claude" / "legion" / "fleet.d" / "*.json"
-    )
+    """Motif des shards : `<base>/fleet.d/*.json` (base `LEGION_FLEET`, `fleet_paths.py`) ;
+    un motif glob explicite dans `LEGION_FLEET` est rendu tel quel (compat)."""
+    return fleet_paths.shard_glob()
 
 
 def _iter_shards() -> list:
@@ -416,9 +418,14 @@ def _self_test() -> int:
         (fleet_d / "bad.json").write_text("ceci n'est pas du JSON", encoding="utf-8")
 
         prev = os.environ.get("LEGION_FLEET")
-        os.environ["LEGION_FLEET"] = str(fleet_d / "*.json")
+        os.environ["LEGION_FLEET"] = str(tmp_path)  # forme canonique : dossier de base
         try:
             metrics, cost, coverage = analyze()
+            # compat : motif glob explicite et ancien chemin de fleet.json -> memes shards
+            n = len(_iter_shards())
+            for legacy in (str(fleet_d / "*.json"), str(tmp_path / "fleet.json")):
+                os.environ["LEGION_FLEET"] = legacy
+                assert len(_iter_shards()) == n, legacy
         finally:
             if prev is None:
                 os.environ.pop("LEGION_FLEET", None)

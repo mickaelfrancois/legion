@@ -258,7 +258,7 @@ local), un worktree propre et un cwd hors du worktree ; il n'emploie jamais `--f
 **Écrivain unique.** `battle.json` et le pointeur `active-battle` ne sont écrits que par
 `scripts/battle_state.py` (le pointeur et la déliaison des sessions à `close` / `abort` ; la liaison `.legion/sessions/<clé>.json` est écrite par le hook `hooks/session_bind.py` via `battle_state.bind_session`, sur chaque appel `init` / `activate` d'une commande enchaînée ; le garde-fou `guard.py` lit la sous-commande et `--battle` par le vrai parser, donc `--repo /x validate` reste une lecture ; il couvre aussi `fan_in.py base|apply|cleanup` lancé sans `--battle` quand la session est liée à une autre battle que le pointeur, ou étrangère : exit 2, message qui nomme `--battle <id> --root <worktree.path>`. `align` et `--self-test` restent permis) (sous-commandes `init`, `transition`, `approve-plan`,
 `set-slices`, `slice`, `next-slice`, `check-cascade`, `merge-reports`, `bump-autocorrect`, `invalidate`, `set-delivery`,
-`set-guard`, `set-meta`, `activate`, `close`, `abort`, `validate`, plus la lecture seule `session-status`, et `touch-files`, qui écrit `battle.json` : il applique la règle `security` automatique aux fichiers touchés hors `slice … done`, GH#115). Sans `--repo`, le CLI part de la racine du dépôt contenant le cwd (`git rev-parse --show-toplevel`, GH#134), donc jamais d'un sous-dossier ; depuis un worktree lié, la racine d'état est le dépôt principal (battle active) ; `init` et `activate` visent toujours le dépôt principal ; `--repo` explicite prime. Les hooks résolvent de la même façon (racine du dépôt contenant le cwd). **Battle de bug (GH#201)** : deux ajouts rétrocompatibles dans `battle.json`, le champ racine `kind` (`"bug"` ; absent ou `null` = battle ordinaire, flux inchangé ; posé par `init --kind bug` ou `set-meta --kind`) et le bloc `regression {test, red_sha, waiver, at}` (posé par `set-meta --regression-test --regression-red-sha`, ensemble, ou `--regression-waiver`, seul). Le cœur pur refuse `build done` d'une battle de bug sans déclaration valide (`regression_declared`) ; la preuve du rouge est une attestation du BUILD que la gate TEST contrôle (règle T5). `build done` exige aussi que toutes les
+`set-guard`, `set-meta`, `activate`, `close`, `abort`, `validate`, plus la lecture seule `session-status`, et `touch-files`, qui écrit `battle.json` : il applique la règle `security` automatique aux fichiers touchés hors `slice … done`, GH#115). Sans `--repo`, le CLI part de la racine du dépôt contenant le cwd (`git rev-parse --show-toplevel`, GH#134), donc jamais d'un sous-dossier ; depuis un worktree lié, la racine d'état est le dépôt principal (battle active) ; `init` et `activate` visent toujours le dépôt principal ; `--repo` explicite prime. Les hooks résolvent de la même façon (racine du dépôt contenant le cwd) ; le guard d'écriture rejoue en plus la décision depuis le chemin cible (S4, § 6.1), car un cwd dans un dépôt imbriqué ou un sous-module ne voit pas la battle du dépôt parent. **Battle de bug (GH#201)** : deux ajouts rétrocompatibles dans `battle.json`, le champ racine `kind` (`"bug"` ; absent ou `null` = battle ordinaire, flux inchangé ; posé par `init --kind bug` ou `set-meta --kind`) et le bloc `regression {test, red_sha, waiver, at}` (posé par `set-meta --regression-test --regression-red-sha`, ensemble, ou `--regression-waiver`, seul). Le cœur pur refuse `build done` d'une battle de bug sans déclaration valide (`regression_declared`) ; la preuve du rouge est une attestation du BUILD que la gate TEST contrôle (règle T5). `build done` exige aussi que toutes les
 slices déclarées (`set-slices`) soient `done` ; `set-slices --replace` remplace la liste
 pendant un re-plan ouvert (`approved_at` à `null`) ou tant que `build` est `pending`
 (déclarer les slices **avant** `approve-plan`) ; sans id, elle vide la liste (BUILD agrégé,
@@ -270,7 +270,7 @@ précondition. Le script vérifie chaque transition de phase (ex. `build` — y 
 tant que le plan n'est pas `accept*` **et** approuvé : `phases.plan.approved_at`), écrit de façon
 atomique (temp + `os.replace`) et resynchronise le shard fleet. `abort [--reason]` marque une
 battle comme abandonnée (`aborted = {at, reason}`) : refusé si la battle est close ou déjà
-abandonnée ; ensuite seul `validate` passe et le pointeur `active-battle` est vidé si
+abandonnée ; ensuite seuls `validate` et `session-status` passent et le pointeur `active-battle` est vidé si
 elle était active. Il porte aussi la **source
 unique** des profils (`PROFILES`, dont `init` dérive `required_gates`) et de
 l'heuristique qui ajoute `security` à `required_gates` sur slice sensible
@@ -283,7 +283,10 @@ n'éditent plus `battle.json` à la main.
 
 Index des battles **à travers les repos** (actives ET clôturées). Point d'entrée
 unique pour tout consommateur (`/fleet`, une UI). **Un fichier par battle** :
-`fleet.d/<sha1(repo_path::id)>.json`. Base surchargeable via `LEGION_FLEET`.
+`fleet.d/<sha1(repo_path::id)>.json`. Base surchargeable via `LEGION_FLEET` (un
+dossier ; une valeur en `.json` vaut son dossier parent — règle unique
+`scripts/fleet_paths.py`, `docs/ui-integration.md` §2), qui fixe aussi l'emplacement du
+journal `plugin-retex.jsonl`. `repo_path` est le chemin absolu résolu du repo.
 
 **Pourquoi des shards et pas un fichier unique ?** Plusieurs sessions Claude tournent
 en parallèle (1 par repo). Un `fleet.json` partagé impliquait un read-modify-write →
@@ -306,7 +309,7 @@ stderr).
 ### 6.1 `guard.py` — périmètre d'écriture
 
 ```
-PreToolUse(Edit|Write|MultiEdit) :   (+ Bash|PowerShell, voir « Filtre Bash » plus bas)
+PreToolUse(Edit|Write|MultiEdit|NotebookEdit) :   (+ Bash|PowerShell, voir « Filtre Bash » plus bas)
   0. CONFINEMENT DES GATES (prioritaire, actif même guard non armé).
      Si `agent_type` ∈ GATE_ARTIFACT (table dérivée de `battle_state.GATE_ARTIFACT`,
      avec repli fail-closed si le script est introuvable ; legion:architect → plan.md,
@@ -351,6 +354,19 @@ PreToolUse(Edit|Write|MultiEdit) :   (+ Bash|PowerShell, voir « Filtre Bash » 
   3. `.legion/**` toujours autorisé (sauf builder, cf. 0b). Bypass délibéré : env var LEGION_GUARD_OFF=1.
 ```
 
+**Racines dérivées de la cible (S4, audit 2026-12-01).** Les racines d'édition et d'état
+viennent d'abord du cwd du hook (`_repo_toplevel` puis `resolve_state_root`). Depuis un cwd
+qui ne voit pas la battle (dépôt imbriqué `git init`, sous-module, dossier hors dépôt), le
+`/freeze` du dépôt parent serait inactif. Pour `Edit|Write|MultiEdit|NotebookEdit`, le hook
+rejoue donc la décision (étapes 0 à 3) avec les racines dérivées du **chemin cible**
+(`battle_state.resolve_target_roots`) : remontée depuis le dossier de la cible jusqu'au premier
+dossier (`.git` ou `.legion/`) dont la racine d'état porte une battle (pointeur valide ou liaison
+de session vivante) ; un dépôt imbriqué sans battle n'arrête pas la remontée ; un worktree lié
+donne (worktree, dépôt principal). Si ces racines diffèrent de celles du cwd, **le blocage
+l'emporte** (exit 2 si l'une des deux décisions bloque). La propriété de session (`foreign`), C8
+et la battle propriétaire s'appliquent à l'identique : une session étrangère n'est pas bloquée
+par la battle d'une autre session. Le filtre Bash reste dérivé du seul cwd.
+
 **Filtre Bash (`PreToolUse(Bash|PowerShell)`, couche 2).** `guard.py` est aussi lancé sur
 `Bash` et `PowerShell`, à côté de `careful.py`. Il ne filtre **que les gates** : la session
 principale et le builder ne sont jamais bloqués ici (le builder est contrôlé par la
@@ -359,9 +375,11 @@ de commande, les redirections vers une cible non autorisée, `rm`/`mv`/`cp`/`tou
 `git add`/`commit`/`checkout`…, `dotnet format` sans `--verify-no-changes`, `npm install`,
 et les cmdlets PowerShell d'écriture. Cibles autorisées : `/dev/null`, `*.log` dans le dossier
 de la battle (hors `ci-failed-*`), dossier temporaire du système hors dépôt. Une commande non
-analysable ou un payload sans `command` est bloqué (fail-closed). **Limites assumées** : le
-filtre ne voit ni `python -c`, ni `bash -c`, ni `eval`, ni un nom de commande dynamique ;
-c'est la couche 1 qui couvre ces cas.
+analysable ou un payload sans `command` est bloqué (fail-closed), de même qu'un nom de
+commande non littéral (`$x`, `$'rm'`, glob), un `git` hors liste blanche de lecture, une cible
+relative après `cd`/`pushd` et un heredoc à délimiteur composite ou dynamique (détail :
+`docs/gate-write-confinement.md` § 4.6). **Limites assumées** : le filtre ne voit ni
+`python -c`, ni `bash -c`, ni `eval` ; c'est la couche 1 qui couvre ces cas.
 
 > **Pourquoi `agent_type`.** Le payload `PreToolUse` porte `agent_type` (nom
 > namespacé du sous-agent appelant, ex. `legion:reviewer` ; la session principale
@@ -431,7 +449,7 @@ plugins/legion/
 │   ├── security.md              # gate sécurité
 │   └── pr-triage.md             # gate ADDRESS (triage des retours de PR)
 ├── hooks/
-│   ├── hooks.json               # PreToolUse: guard (Edit|Write|MultiEdit, Bash|PowerShell), careful (Bash|PowerShell) · PostToolUse: fleet_sync, session_bind (Bash|PowerShell) · Stop/SubagentStop: usage_track
+│   ├── hooks.json               # PreToolUse: guard (Edit|Write|MultiEdit|NotebookEdit, Bash|PowerShell), careful (Bash|PowerShell) · PostToolUse: fleet_sync, session_bind (Bash|PowerShell) · Stop/SubagentStop: usage_track
 │   ├── guard.py                 # périmètre d'écriture + confinement gates + artefact non vide + filtre Bash des gates (exit 2 = block)
 │   ├── careful.py               # avertit sur commandes destructrices (warn)
 │   ├── session_bind.py          # PostToolUse : lie la session à la battle après un `init` / `activate` réussi, sur chaque appel `battle_state.py` d'une commande enchaînée (liaison finale = dernier appel réussi ; `.legion/sessions/<clé>.json`, exit 0 toujours)

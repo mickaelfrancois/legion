@@ -8,8 +8,9 @@ l'adapter. « Le plugin » = legion en priorite (orchestrateur, gates, hooks,
 commandes, scripts) ; chaque entree peut aussi viser un plugin delegue
 (`dotnet-claude-kit`) quand il est la source.
 
-Stockage : `~/.claude/legion/plugin-retex.jsonl` (append-only => sur en
-concurrence, jamais de read-modify-write). Surchargeable par `--journal`.
+Stockage : `<base>/plugin-retex.jsonl`, base = `~/.claude/legion` ou celle que fixe
+`LEGION_FLEET` (meme regle que l'index fleet : `fleet_paths.py`) ; append-only => sur en
+concurrence, jamais de read-modify-write. `--journal` explicite prioritaire.
 
 Cycle de vie (toujours append-only) : une entree recoit un **id stable** (derive
 de son contenu). La traiter = appendre un **tombstone** `{type:"resolved", id}` ;
@@ -45,6 +46,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet_paths  # noqa: E402 - regle unique LEGION_FLEET (stdlib seule)
+
 _REQUIRED = ("plugin", "observation", "suggestion")
 
 
@@ -53,9 +57,8 @@ def _now_iso() -> str:
 
 
 def _journal_path(explicit: str | None) -> Path:
-    if explicit:
-        return Path(explicit)
-    return Path.home() / ".claude" / "legion" / "plugin-retex.jsonl"
+    """`--journal` explicite, sinon `<base LEGION_FLEET>/plugin-retex.jsonl`."""
+    return fleet_paths.retex_journal(explicit)
 
 
 def _entry_id(entry: dict) -> str:
@@ -270,8 +273,27 @@ def main() -> int:
     return 1
 
 
+def _t_journal_path_follows_fleet_base() -> None:
+    import os
+    import tempfile
+    prev = os.environ.get("LEGION_FLEET")
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "base"
+            for value in (str(base), str(base / "fleet.json")):
+                os.environ["LEGION_FLEET"] = value
+                assert _journal_path(None) == base / "plugin-retex.jsonl", value
+                assert _journal_path("x.jsonl") == Path("x.jsonl"), value  # explicite prioritaire
+    finally:
+        if prev is None:
+            os.environ.pop("LEGION_FLEET", None)
+        else:
+            os.environ["LEGION_FLEET"] = prev
+
+
 def _self_test() -> int:
     import tempfile
+    _t_journal_path_follows_fleet_base()
     with tempfile.TemporaryDirectory() as d:
         journal = Path(d) / "plugin-retex.jsonl"
         entries = [

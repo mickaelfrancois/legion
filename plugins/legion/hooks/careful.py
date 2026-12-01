@@ -6,6 +6,11 @@ Active uniquement si une battle est active et que son `guard.careful` est vrai
 motif destructeur declenche un avertissement stderr (exit 0 -- jamais de blocage,
 contrairement a `guard.py`). Objectif : faire reflechir, pas empecher.
 
+Analyse par segment de commande (B30) : options separees ou longues (`rm -r -f`,
+`--recursive --force`), options globales de git, refspec `+branche`, `checkout .`,
+`restore` sans `--staged` ; un segment de recherche (`grep`, `rg`, `git grep`/`log`) n'est
+jamais signale. Entree illisible ou de forme inattendue (B9) : exit 0 silencieux.
+
 Tests CLI :
     py careful.py --self-test
 """
@@ -47,6 +52,89 @@ DESTRUCTIVE = [
 ]
 
 
+# Analyse par segment (B30) : options separees (`rm -r -f`), longues (`--recursive --force`),
+# options globales de git (`git -C . reset --hard`), refspec forcee (`+main`), `checkout .`,
+# `restore` sans `--staged`. Les motifs SQL sont ignores dans un segment de recherche
+# (`grep -rn "DROP TABLE" src` n'est pas destructeur).
+_SQL_PATTERNS = [p for p in DESTRUCTIVE if p[1] in ("DROP TABLE/DATABASE", "TRUNCATE TABLE")]
+_SEARCH_TOOLS = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "ack", "findstr", "select-string",
+                           "sls", "git-grep"})
+_SEGMENT_PREFIXES = frozenset({"sudo", "doas", "env", "nice", "nohup", "time", "command", "builtin",
+                               "exec", "xargs", "timeout", "noglob", "nocorrect", "setsid", "ionice",
+                               "stdbuf", "!", "{", "(", "if", "then", "else", "elif", "do", "while",
+                               "until"})
+_GIT_GLOBAL_ARG = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _segments(command: str) -> list[list[str]] | None:
+    """Segments de commande (mots) separes par `;`, `|`, `&&`, `||`, `&`, saut de ligne.
+    None si la commande n'est pas decoupable (quote non fermee...)."""
+    import shlex
+    try:
+        lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        words = list(lexer)
+    except ValueError:
+        return None
+    segs: list[list[str]] = [[]]
+    for w in words:
+        if w and set(w) <= set(";&|()"):
+            segs.append([])
+        else:
+            segs[-1].append(w)
+    return [s for s in segs if s]
+
+
+def _segment_name(words: list[str]) -> tuple[str | None, list[str]]:
+    """(nom de commande, arguments) d'un segment, prefixes (`sudo`, `env`...) et affectations sautes."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        name = w.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        if _ASSIGN.match(w) or (i > 0 and w.startswith("-") and words[i - 1].replace("\\", "/")
+                                .rsplit("/", 1)[-1].casefold() in _SEGMENT_PREFIXES):
+            i += 1
+        elif name in _SEGMENT_PREFIXES:
+            i += 1
+        else:
+            return name.removesuffix(".exe"), words[i + 1:]
+    return None, []
+
+
+def _short_flags(args: list[str]) -> set[str]:
+    return {ch for a in args if a.startswith("-") and not a.startswith("--") for ch in a[1:]}
+
+
+def _segment_label(words: list[str]) -> str | None:
+    name, args = _segment_name(words)
+    if name == "rm":
+        flags = _short_flags(args)
+        recursive = bool(flags & {"r", "R"}) or "--recursive" in args
+        force = "f" in flags or "--force" in args
+        if recursive and force:
+            return "rm -rf"
+    if name == "git":
+        i = 0
+        while i < len(args) and args[i].startswith("-"):
+            i += 2 if args[i] in _GIT_GLOBAL_ARG else 1
+        sub, rest = (args[i], args[i + 1:]) if i < len(args) else (None, [])
+        flags = _short_flags(rest)
+        if sub == "reset" and "--hard" in rest:
+            return "git reset --hard"
+        if sub == "push" and ("f" in flags or any(a.startswith("--force") or a == "--mirror"
+                                                  for a in rest)
+                              or any(a.startswith("+") for a in rest)):
+            return "git push --force"
+        if sub == "clean" and ("f" in flags or "--force" in rest):
+            return "git clean -f"
+        if sub == "checkout" and ("--" in rest or "." in rest or "f" in flags or "--force" in rest):
+            return "git checkout -- (discard)"
+        if sub == "restore" and not ({"--staged", "-S"} & set(rest) and not {"--worktree", "-W"} & set(rest)):
+            return "git restore (discard)"
+    return None
+
+
 def _careful_active(repo_root: Path, data: dict | None = None) -> bool:
     """Battle de la session du payload (GH#170) : liaison de session, sinon pointeur ;
     session `foreign` ou sans battle -> inactif."""
@@ -58,20 +146,35 @@ def _careful_active(repo_root: Path, data: dict | None = None) -> bool:
 
 
 def _command_text(data: dict) -> str:
-    inp = data.get("tool_input") or {}
-    return str(inp.get("command", ""))
+    inp = data.get("tool_input")
+    return str(inp.get("command", "")) if isinstance(inp, dict) else ""
 
 
 def _match(command: str):
-    for pattern, label in DESTRUCTIVE:
-        if pattern.search(command):
+    segs = _segments(command)
+    if segs is None:   # non decoupable : motifs bruts sur toute la commande
+        for pattern, label in DESTRUCTIVE:
+            if pattern.search(command):
+                return label
+        return None
+    for words in segs:
+        name, args = _segment_name(words)
+        sub = next((a for a in args if not a.startswith("-")), None) if name == "git" else None
+        if name in _SEARCH_TOOLS or sub in ("grep", "log"):
+            continue   # recherche : `grep -rn "DROP TABLE" src` ne detruit rien
+        label = _segment_label(words)
+        if label:
             return label
+        text = " ".join(words)
+        for pattern, label in DESTRUCTIVE:
+            if pattern.search(text):
+                return label
     return None
 
 
-def _handle(data: dict, repo_root: Path) -> tuple[int, str]:
+def _handle(data, repo_root: Path) -> tuple[int, str]:
     """Decision du hook : (exit_code, message stderr). Ne bloque jamais (exit 0)."""
-    if data.get("tool_name") not in SHELL_TOOLS:
+    if not isinstance(data, dict) or data.get("tool_name") not in SHELL_TOOLS:
         return 0, ""
     if _IMPORT_ERROR is not None:
         return 0, f"[careful] careful desactive : installation legion incomplete ({_IMPORT_ERROR})."
@@ -92,6 +195,42 @@ def _t_careful_match() -> None:
     assert _match("git push --force origin main") == "git push --force"
     assert _match("dotnet build") is None
     assert _match("Remove-Item -Recurse -Force .\\bin") is not None
+
+
+def _t_careful_patterns_b30() -> None:
+    """B30 : variantes destructrices detectees ; recherche d'un motif SQL/rm non signalee."""
+    detected = {
+        "rm -r -f x": "rm -rf", "rm --recursive --force x": "rm -rf", "rm -R -f x": "rm -rf",
+        "sudo rm -fr x": "rm -rf", "ls && rm -r --force x": "rm -rf",
+        "git -C . reset --hard": "git reset --hard", "git reset --hard HEAD~1": "git reset --hard",
+        "git push origin +main": "git push --force", "git push -f": "git push --force",
+        "git push --force-with-lease": "git push --force",
+        "git checkout .": "git checkout -- (discard)", "git checkout -- f": "git checkout -- (discard)",
+        "git restore .": "git restore (discard)", "git restore --worktree --staged f": "git restore (discard)",
+        "git clean -fd": "git clean -f", "sqlcmd -Q 'DROP TABLE x'": "DROP TABLE/DATABASE",
+        "dotnet ef database drop -f": "dotnet ef database drop",
+        "echo 'unclosed rm -rf x": "rm -rf",   # non decoupable : motifs bruts
+    }
+    for cmd, label in detected.items():
+        assert _match(cmd) == label, (cmd, _match(cmd))
+    for cmd in ('grep -rn "DROP TABLE" src', "rg 'rm -rf' docs", "git grep 'TRUNCATE TABLE'",
+                "git log -S 'DROP TABLE'", "git restore --staged f", "git push origin main",
+                "git checkout main", "rm -r x", "rm -f x", "dotnet build"):
+        assert _match(cmd) is None, (cmd, _match(cmd))
+
+
+def _t_careful_bad_input_b9() -> None:
+    """B9 : stdin non objet, `tool_input` non objet, JSON trop imbrique -> exit 0, stderr vide."""
+    import subprocess
+    with tempfile.TemporaryDirectory() as d:
+        root = _make_repo(d, "b1", '{"guard":{"careful":true}}')
+        for raw in ("[1]", '"x"', "5", '{"tool_name":"Bash","tool_input":"rm -rf x"}',
+                    '{"tool_name":"Bash","tool_input":["rm -rf x"]}', "[" * 100000, "{oops", ""):
+            proc = subprocess.run([sys.executable, str(Path(__file__).resolve())], input=raw,
+                                  cwd=str(root), capture_output=True, text=True, timeout=30)
+            assert proc.returncode == 0 and proc.stderr == "", (raw[:40], proc.returncode, proc.stderr)
+        assert _handle([1], root) == (0, "")
+        assert _handle({"tool_name": "Bash", "tool_input": "rm -rf x"}, root) == (0, "")
 
 
 def _make_repo(d: str, pointer: str | None, battle_json: str | None = None) -> Path:
@@ -216,6 +355,8 @@ def _self_test() -> int:
         print(f"FAIL: import de scripts/battle_state.py impossible ({_IMPORT_ERROR})", file=sys.stderr)
         return 1
     _t_careful_match()
+    _t_careful_patterns_b30()
+    _t_careful_bad_input_b9()
     _t_careful_pointer_blank()
     _t_careful_invalid_id()
     _t_careful_nominal()
@@ -233,18 +374,23 @@ def main() -> int:
     if "--self-test" in sys.argv:
         return _self_test()
 
+    # B9 : entree illisible, non-objet, `tool_input` non-objet, JSON trop imbrique, erreur interne
+    # -> exit 0 silencieux (careful n'avertit que ; il ne doit jamais sortir en 1 avec une trace).
     try:
         data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError):
+        if not isinstance(data, dict):
+            return 0
+        # GH#68 : depuis un worktree lie, la battle vit dans le depot principal (racine d'etat).
+        cwd = Path.cwd()
+        root = cwd if _IMPORT_ERROR is not None else resolve_state_root(cwd)
+        code, message = _handle(data, root)
+        if message:
+            print(message, file=sys.stderr)
+        return code  # ne bloque jamais
+    except BaseException as exc:  # noqa: BLE001 - y compris RecursionError
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
         return 0
-
-    # GH#68 : depuis un worktree lie, la battle vit dans le depot principal (racine d'etat).
-    cwd = Path.cwd()
-    root = cwd if _IMPORT_ERROR is not None else resolve_state_root(cwd)
-    code, message = _handle(data, root)
-    if message:
-        print(message, file=sys.stderr)
-    return code  # ne bloque jamais
 
 
 if __name__ == "__main__":
