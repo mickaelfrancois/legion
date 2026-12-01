@@ -172,7 +172,7 @@ du repo (utile si l'UI veut signaler « la battle en cours dans ce repo »). Dep
   },
   "guard": { "allow": ["src/Billing.Api/**", "tests/**"], "deny": [], "careful": false },
   "run": { "mode": "autonomous", "autocorrect": { "per_gate": {}, "total": 0 } },
-  "delivery": { "pr_url": null, "pr_state": null, "ci": null, "checked_at": null }
+  "delivery": { "pr_url": null, "pr_state": null, "ci": null, "merge": null, "checked_at": null }
 }
 ```
 
@@ -233,7 +233,7 @@ Pipeline : `THINK → PLAN → BUILD → LINT → REVIEW → TEST → [SECURITY]
   défensive habituelle.
 - **Statut de phase** : `pending` | `in_progress` | `done` | `blocked`.
 - **Verdict de gate** (champ `verdict` des phases tenues par une gate :
-  plan/review/test/sécurité) : `accept` | `accept_with_opportunity` | `revise` |
+  plan/lint/review/test/sécurité) : `accept` | `accept_with_opportunity` | `revise` |
   `reject`. Un `revise`/`reject` ⇒ phase `blocked` ⇒ battle `blocked`.
 
 Affichage suggéré : une frise des phases avec leur statut ; badge « bloqué » +

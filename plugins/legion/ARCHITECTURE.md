@@ -156,7 +156,7 @@ fichiers pour challenger l'archi et ne remonter que son verdict.
 > **issues GitHub** sur le repo cible — c'est la **3ᵉ sortie** du REFLECT, à côté de
 > l'apprentissage code (mémoire projet) et du RETEX outillage (journal central, §8).
 
-### 4.1 Les cinq gates
+### 4.1 Les six gates
 
 | Sous-agent | Lecture seule (sur le code) ? | Modèle | Mandat |
 |---|---|---|---|
@@ -165,6 +165,7 @@ fichiers pour challenger l'archi et ne remonter que son verdict.
 | **reviewer** | Oui + outil `LSP` natif, optionnel, repli tracé | sonnet | Correction, conformité au plan, performance, lisibilité, antipatterns, dead code. |
 | **test-engineer** | Oui sur le code (exécute les tests) | sonnet | Les tests existent, passent, et couvrent la matrice du `plan.md`. |
 | **security** | Oui | opus | OWASP/secrets/NuGet vulnérables/auth — détecteurs internes S1–S6. |
+| **pr-triage** | Oui (Read/Grep/Glob) | sonnet | Gate ADDRESS : classe chaque thread de revue PR (cible, type, re-gate) ; écrit `pr-feedback.md`. |
 
 > Chacune **écrit son seul artefact** (`plan.md` / `gate-*.md`), confinée par
 > `guard.py` ; aucune ne touche le code (cf. invariant § 4). `Write` figure donc dans
@@ -502,8 +503,14 @@ plugins/legion/
   `permissionMode`. Lecture seule **sur le code** pour les gates de revue : elles
   écrivent leur seul artefact, confinées par le guard (cf. §4, §6.1).
 - **Verdict en cascade** `accept | accept_with_opportunity | revise | reject`.
-- **Shell** : pas de `cd`, pas de chaînage `&&`/`;`/`|`, pas de redirection.
-- **Pas de duplication** : toute capacité existante est invoquée via `Skill`.
+- **Shell** : pas de `cd`, pas de chaînage `&&`/`;`/`|`, pas de redirection **par défaut**,
+  sauf les formes explicitement prescrites par la doctrine : le pipe
+  `gh issue view … | untrusted.py issue` (et `gh api graphql … | untrusted.py threads`,
+  obligatoires : le contenu tiers est nettoyé avant lecture), les redirections
+  `gh pr view … > pr-status.json` et `gh run view … --log-failed > ci-failed-<run-id>.log`,
+  et le sous-shell `( cd "<wt>" && … )` toléré pour un outil sans option de répertoire
+  (le rapport le signale).
+- **Pas de duplication** : le plugin ne redéfinit pas une capacité déjà fournie par Claude Code ou par un skill propre (`battle-workflow`, `recon`) ; les règles de revue, sécurité, architecture et test sont internalisées dans les agents (plus de plugin tiers requis, cf. note de migration du README racine).
 
 ---
 
@@ -605,7 +612,7 @@ Toute correction déterministe se fait sans lui.
 | **2. Boucle non convergente** | Aucun FAIL ciblé résolu d'une tentative à l'autre (progrès = identité des FAIL, pas le compte brut), ou plafond atteint (2 tentatives/gate, 6 tentatives au global). | Escalade avec le détail : gate, FAIL résolus/persistants/nouveaux, tentatives. |
 | **3. Déviation du plan** | La correction requise sort du périmètre figé (slices de `plan.md` ou `guard.allow`). | Escalade : re-planification nécessaire. |
 | **4. Filets DELIVER** | Base locale en retard sur `origin`, remote vide, fichier hors whitelist de commit, `.gitignore` auto-induit. | Escalade : résoudre le filet, puis DELIVER reprend. |
-| **5. Préflight défaillant** | `python` absent, `gh` absent/non authentifié, stack ambiguë. | Escalade : résoudre l'environnement. |
+| **5. Préflight défaillant** | `python` absent ou stack ambiguë (bloquants) ; `gh` absent/non authentifié = avertissement (intake inline, slug sans `gh`), bloquant seulement si un besoin réel de `gh` subsiste (ex. `deliver` sans PR manuelle possible). | Escalade : résoudre l'environnement. |
 | **6. Faute d'écriture d'une gate** | `tree-verify` détecte une écriture d'une gate dans l'arbre (contrôle d'intégrité de l'arbre, `battle.md` §E). Le verdict ne compte pas. | Escalade : phase `blocked` sans verdict, ni nouvelle tentative ni restauration. Relayer `changed` / `out_of_scope`. |
 | **7. Fusion du lot parallèle** | Le fan-in d'un lot `--auto` échoue : conflit (`overlap`, `dirty`, `apply`) rapporté par `fan_in.py apply`, ou vérification du projet rouge après la fusion (`battle.md` §D). Un refus hors périmètre reste en cas 3. | Escalade : slices du lot `blocked`, worktrees conservés ; relayer la slice, le type de conflit et les fichiers. Le lot est à re-découper. |
 | **8. Contexte saturé (proposition de reset)** | À un point de reset (T1, T2 ou T3, section « Reset de contexte »), `context_check.py measure` rend `propose: true` (contexte > 400k, aucune phase ni slice en cours) et l'humain n'a pas déjà refusé dans la session. | Écrire `resume-notes.md`, rendre la main avec la proposition `/clear` puis `/legion:battle resume <id>` ; sur « continuer », reprendre sans nouvelle proposition. Mesure impossible : aucune proposition, aucune erreur. |

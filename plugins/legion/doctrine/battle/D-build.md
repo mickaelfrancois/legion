@@ -42,7 +42,7 @@ case 3** with `out_of_scope`. The same wrap applies to every corrective BUILD (�
 **Mode — inline (default).** Code the slice yourself in this session, applying the
 same conventions as the `builder` agent: its internal code rules and xUnit conventions, the repo's neighbouring code and tests
 first. Verify with
-`dotnet build` from the current directory (worktree mode: `dotnet build "<wt>/…"`, see the block « Worktree mode — working from the main checkout »; or `dotnet build <stack.build_target>`
+`dotnet build` from the current directory (worktree mode: `dotnet build "<wt>/…"`, see the block « Worktree mode — working from the main checkout » in `checks.md`; or `dotnet build <stack.build_target>`
 when `battle.json.stack.build_target` is set — repo without a `.sln`); **note the
 warning count** from the build summary. For `all`, build **each slice in order**,
 collecting a `{ slice_id, build_ok, warnings }` per slice and recording it with `slice …`
@@ -171,7 +171,7 @@ parallel batch in this fixed order:
     requires its report, which you already wrote at step 2.
 11. Verify the project **once** for the whole batch, on the integration tree (worktree mode: on
     `<wt>`, with the tool's directory option, see the block « Worktree mode — working from
-    the main checkout »): the stack's build and tests (.NET:
+    the main checkout » in `checks.md`): the stack's build and tests (.NET:
     `dotnet build` + `dotnet test`; other stack: the repo's commands). If red:
     `transition build blocked`, escalation **case 7**, worktrees kept.
 12. If green: `python "<plugin-root>/scripts/fan_in.py" cleanup --base <base> --battle <id> --slice <id> "<builder-wt>" …`

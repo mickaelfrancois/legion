@@ -5,7 +5,7 @@
 **Before anything else:**
 
 1. **Python** — run `python --version`, and if it fails `python3 --version`. The
-   plugin's **hooks** (`guard`/`careful`/`fleet_sync`/`usage_track`) are launched
+   plugin's **hooks** (`guard`/`careful`/`fleet_sync`/`session_bind`/`usage_track`) are launched
    by Claude Code with `python`, falling back to `python3` (Linux/macOS), and
    **fail silently** if neither exists — so a battle started without Python runs
    with **no write-scope guardrail, no fleet index, no usage tracking**. Use the
@@ -202,7 +202,7 @@ the detected stack at the top of `spec.md` so a resumed session inherits it.
    This is the only place `EnterWorktree` / `ExitWorktree` appear: never use `EnterWorktree`.
 
    From now on the session works **from the main checkout** on the worktree's files: see
-   the block « Worktree mode — working from the main checkout » below. The state is read and
+   the block « Worktree mode — working from the main checkout » (`checks.md`). The state is read and
    written through the scripts and `<state>` paths only.
 
    **Pointer taken.** `init` and `activate` print `previous_active` and `warnings`. If
@@ -211,20 +211,10 @@ the detected stack at the top of `spec.md` so a resumed session inherits it.
    whether to go on. This is why every `battle_state.py` call after `init` carries
    `--battle <id>`.
 
-   **Worktree mode — working from the main checkout.** Applies to §C, §D, §E and §G whenever
-   `battle.json` has a `worktree` block (`worktree.path`, `<wt>` below):
-   - Write and Edit target **absolute** paths under `<wt>` (`<wt>/src/x`), never the main
-     checkout's copy of the file. `guard.py` resolves the battle that owns a path under
-     `<main>/.claude/worktrees/<id>/` from the path itself, whichever battle is active.
-   - Run every tool with its own directory option, with plain paths: `git -C "<wt>"`,
-     `artifact_check.py … --root "<wt>"`, `base_freshness.py --repo "<wt>"`, `pytest <wt>/…`,
-     `dotnet build "<wt>/…"`, `npm --prefix "<wt>"`. A subshell `( cd "<wt>" && … )` is
-     tolerated **only** for a tool with no directory option, and the report says so.
-   - Never a bare `cd`: the working directory of the session never moves.
-   - Paths in the clear, never a shell variable such as `$WT`. `<plugin-root>` is not one: Claude Code
-     replaces it with the plugin's real path when this file is loaded.
-   - Every agent receives a **Code root** input = `<wt>` and must run its commands from it,
-     never from the cwd. Gates still write their artifact under `<state>/.legion/`.
+   **Worktree mode — working from the main checkout.** The rules (absolute paths under `<wt>`,
+   tools run with their own directory option, never a bare `cd`, **Code root** given to the
+   agents) live in `checks.md`, section « Worktree mode — working from the main checkout »,
+   which `start` already reads. They apply from here on.
 
 3. **THINK — seed `spec.md`.** Branch on the shape of `<issue|slug>`:
 
@@ -385,7 +375,8 @@ the detected stack at the top of `spec.md` so a resumed session inherits it.
    Otherwise, **invoke the `architect` gate** with the `Agent` tool
    (`subagent_type: architect`), wrapped in the **tree integrity check** (§E, standard
    form, no filter). Pass a self-contained prompt: the absolute path
-   of `spec.md`, the battle directory, and the repo root. The agent **writes**
+   of `spec.md`, the battle directory, the repo root and, in worktree mode, the **Code root**
+   (`worktree.path`). The agent **writes**
    `plan.md` itself (the guard confines it to that single file) and **returns** a
    verdict + the artifact path — not the content.
 

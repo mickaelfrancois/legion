@@ -28,11 +28,11 @@ sequence:
    A non-zero exit caused by a conflict is expected.
 5. List the unmerged paths with `git diff --name-only --diff-filter=U`. If one of them is
    outside `guard.allow`: `git merge --abort`, then escalation case 3, writing nothing.
-6. Run `tree-snapshot --guard` (§E), **after** the merge.
+6. Run `artifact_check.py tree-snapshot --battle <id> --out "<state>/.legion/battles/<id>/_tree-before.json"` (§E, `--root "<worktree>"` en mode worktree), **after** the merge ; garder le `fingerprint` affiché.
 7. The builder resolves the listed files, inline or delegated with the list and the
    instruction "resolve, write nothing else". It runs the project verification (the
    stack's build/test). It does **neither** `git add` **nor** `git commit`.
-8. Run `tree-verify --guard`. If `out_of_scope` is not empty: `git merge --abort`, then
+8. Run `artifact_check.py tree-verify --battle <id> --before "<state>/.legion/battles/<id>/_tree-before.json" --fingerprint <fingerprint> --guard` (`--root "<worktree>"` en mode worktree). If `out_of_scope` is not empty: `git merge --abort`, then
    escalation case 3. A write fault is case 6.
 9. `git diff --name-only --diff-filter=U` must be empty, and `git rev-parse MERGE_HEAD`
    must equal `<base_sha>`. Then defensive `git reset -q HEAD .legion`,
@@ -125,7 +125,7 @@ Forbidden: any history rewrite and any forced push.
 2. **Triage.** Invoke the `pr-triage` gate via `Agent` (`subagent_type: pr-triage`),
    wrapped in the **tree integrity check** (§E, standard form, no filter).
    Self-contained prompt: `plan.md` path, `_threads.json` path, battle dir, repo
-   root, the PR branch (`<me>/<token>`; in worktree mode `worktree.branch`), and the
+   root, the **Code root** (worktree mode only: `worktree.path`; see `checks.md`), the PR branch (`<me>/<token>`; in worktree mode `worktree.branch`), and the
    `ignored` list of step 1 (metadata only: `thread_id`, `file`, `line`, `reason`; never
    any comment text). The gate **writes** `pr-feedback.md` itself
    (appending this round when the file already exists — the guard confines it to
