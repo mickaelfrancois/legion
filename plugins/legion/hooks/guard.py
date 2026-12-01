@@ -52,6 +52,10 @@ Regles :
   relative est refusee (cwd inconnu). Ne voit ni `python -c`, ni `bash -c`, ni `eval` : la garantie
   est portee par `artifact_check.py tree-verify`.
 - **NotebookEdit** (S5) : traite comme Edit/Write, chemin `notebook_path`.
+- **Racines depuis la cible** (S4) : pour un outil d'ecriture, la decision est rejouee avec les
+  racines derivees du chemin cible (`battle_state.resolve_target_roots`) quand elles different de
+  celles du cwd ; le blocage l'emporte. Un cwd dans un depot imbrique (`git init`, sous-module) ou
+  hors depot ne desactive donc plus le `/freeze` du depot qui porte la battle. `foreign` respecte.
 - **Checkout principal protege (battle en worktree, GH#152, C8)** : quand la battle active porte
   un bloc `worktree` dont `path` existe, toute ecriture (Edit/Write/MultiEdit) qui tombe sous la
   racine d'etat (le checkout principal), hors de `worktree.path`, hors `.legion/**`, hors
@@ -201,6 +205,12 @@ try:
     from battle_state import _build_parser as _build_parser_src
 except Exception:  # noqa: BLE001
     _build_parser_src = None
+# Racines derivees du CHEMIN CIBLE (S4, audit 2026-12-01). Import isole : absent (battle_state.py
+# plus ancien ou installation incomplete) -> seule la decision depuis le cwd s'applique (comportement d'avant).
+try:
+    from battle_state import resolve_target_roots as _resolve_target_roots_src
+except Exception:  # noqa: BLE001
+    _resolve_target_roots_src = None
 
 
 def _resolved(state: Path, data) -> tuple[str | None, dict | None, str]:
@@ -2113,6 +2123,39 @@ def _anchor_relative_path(data: dict, cwd: Path, edit_root: Path) -> dict:
     return {**data, "tool_input": {**tool_input, key: str(cwd / fp)}}
 
 
+def _target_roots_decision(data, cwd: Path, roots: tuple[Path, Path]) -> tuple[int, str] | None:
+    """S4 (audit 2026-12-01) : seconde decision, comme si le hook tournait a la racine qui porte la
+    battle de la CIBLE (`battle_state.resolve_target_roots`). Le cwd d'un depot imbrique (`git init`,
+    sous-module) ou hors depot ne voit pas la battle du depot parent : sans elle, `/freeze` serait inactif.
+
+    None -> pas de seconde decision (outil non ecrivant, chemin absent, resolveur indisponible, aucune
+    battle trouvee depuis la cible, ou memes racines que depuis le cwd). Sinon `(code, message)` de
+    `_safe_decide` sur ces racines, cible ancree en absolu sur le cwd. La propriete de session
+    (`foreign`), C8 et la battle proprietaire s'appliquent via `_decide`. Ne leve jamais (filet de
+    `_safe_decide` ; resolveur a contrat « jamais d'exception »).
+    """
+    if _resolve_target_roots_src is None or not isinstance(data, dict):
+        return None
+    if data.get("tool_name") not in WRITE_TOOLS:
+        return None
+    tool_input = data.get("tool_input")
+    key = _path_key(data)
+    fp = tool_input.get(key) if isinstance(tool_input, dict) else None
+    if not isinstance(fp, str) or not fp:
+        return None
+    target = fp if os.path.isabs(fp) else str(cwd / fp)
+    try:
+        troots = _resolve_target_roots_src(target)
+    except Exception:  # noqa: BLE001 - contrat du resolveur ; ceinture
+        return None
+    if troots is None:
+        return None
+    t_edit, t_state = Path(troots[0]), Path(troots[1])
+    if (t_edit, t_state) == tuple(roots):
+        return None
+    return _safe_decide({**data, "tool_input": {**tool_input, key: target}}, t_edit, t_state)
+
+
 def main() -> int:
     if "--self-test" in sys.argv:
         return _self_test()
@@ -2130,6 +2173,11 @@ def main() -> int:
         data = _anchor_relative_path(data, cwd, edit_root)
         _probe(data, state_root)
         code, message = _safe_decide(data, edit_root, state_root)
+        if code != 2:
+            # S4 : les racines du cwd ne suffisent pas (depot imbrique, hors depot) ; le blocage gagne.
+            second = _target_roots_decision(data, cwd, (edit_root, state_root))
+            if second is not None and second[0] == 2:
+                code, message = second
 
         if code == 2 and os.environ.get("LEGION_GUARD_OFF") == "1":
             _emit(f"[guard bypass] {message}")
@@ -3237,6 +3285,92 @@ def _t_guard_wt_main_inactive(bs) -> None:
     _with_wt(bs, "_t_guard_wt_main_inactive", body)
 
 
+def _t_guard_target_roots_s4(bs) -> None:
+    """S4 (audit 2026-12-01) : `/freeze` s'applique quand le cwd du hook est un depot imbrique
+    (`git init`, sous-module simule), hors depot, ou ailleurs qu'au worktree vise ; session etrangere
+    et artefacts legitimes non bloques. Hook reel en sous-processus, vrais `git init` / `git worktree add`."""
+    import subprocess
+
+    def body(main, wt, wt_out):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def git(*args):
+            subprocess.run(["git", "-c", "init.defaultBranch=main", *args], env=env, check=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        nested, sm = main / "vendor" / "sub", main / "vendor" / "sm"
+        nested.mkdir(parents=True)
+        git("init", str(nested))
+        (main / ".git" / "modules").mkdir()
+        git("init", "--separate-git-dir", str(main / ".git" / "modules" / "sm"), str(sm))
+        assert (sm / ".git").is_file()
+        docs, src = str(main / "docs" / "x.md"), str(main / "src" / "a.cs")
+
+        def ed(p, a="claude", cwd_field=None, **extra):
+            ev = _ev("Edit", a, p, **extra)
+            if cwd_field is not None:
+                ev["cwd"] = str(cwd_field)
+            return ev
+        # reproduction de l'audit : cwd = depot imbrique -> exit 2 (etait 0), comme depuis la racine
+        for cwd in (nested, sm, main):
+            code, err = _run_hook(ed(docs, cwd_field=cwd), cwd)
+            assert code == 2 and "hors du perimetre" in err and "`docs/x.md`" in err, (cwd, code, err)
+            code, err = _run_hook(ed(src), cwd)
+            assert code == 0, (cwd, code, err)
+        code, err = _run_hook(ed("../../docs/x.md"), nested)                 # relatif depuis l'imbrique
+        assert code == 2, (code, err)
+        nb = {"tool_name": "NotebookEdit", "agent_type": "claude",
+              "tool_input": {"notebook_path": str(main / "docs" / "n.ipynb"), "new_source": "x"}}
+        assert _run_hook(nb, nested)[0] == 2                                  # NotebookEdit idem
+        code, err = _run_hook(ed(docs), nested, LEGION_GUARD_OFF="1")        # bypass delibere intact
+        assert code == 0 and "[guard bypass]" in err, (code, err)
+        with tempfile.TemporaryDirectory() as out:                            # cwd hors de tout depot
+            out = Path(os.path.realpath(out))
+            assert _run_hook(ed(docs), out)[0] == 2
+            assert _run_hook(ed(src), out)[0] == 0
+            # worktree reel (`git worktree add`) : la cible est jugee relativement au worktree
+            for w in (wt, wt_out):
+                code, err = _run_hook(ed(str(w / "docs" / "x")), out)
+                assert code == 2 and "`docs/x`" in err, (w, code, err)
+                assert _run_hook(ed(str(w / "src" / "x")), out)[0] == 0, w
+        # artefacts legitimes ecrits depuis le worktree (racines cible (main, main) != (wt, main))
+        art = str(main / ".legion" / "battles" / "B" / GATE_ARTIFACT["legion:lint"])
+        assert _run_hook(_ev("Write", "legion:lint", art, content="# x"), wt)[0] == 0
+        rep = str(main / ".legion" / "battles" / "B" / "build-report.md")
+        assert _run_hook(_ev("Write", "legion:builder", rep, content="# b"), wt)[0] == 0
+        assert _run_hook(_ev("Write", "legion:builder", str(wt / "src" / "x"), content="b"), wt)[0] == 0
+        assert _run_hook(_ev("Write", "legion:builder", str(wt / "docs" / "x"), content="b"), wt)[0] == 2
+        # session etrangere : le pointeur B est lie a `sidB` ; `sidX` n'a aucune battle -> libre
+        bs.bind_session(main, "sidB", "B")
+        assert _run_hook(_sev(ed(docs), "sidX"), nested)[0] == 0
+        assert _run_hook(_sev(ed(docs), "sidB"), nested)[0] == 2                # proprietaire : bloque
+        assert _run_hook(_sev(ed(docs), None), nested)[0] == 2                  # sans cle : pointeur
+        # fonction : resolveur absent / outil non ecrivant / memes racines -> pas de seconde decision
+        global _resolve_target_roots_src
+        saved = _resolve_target_roots_src
+        try:
+            assert _target_roots_decision(ed(docs), nested, (nested, nested)) is not None
+            assert _target_roots_decision(ed(docs), main, (main, main)) is None
+            assert _target_roots_decision({"tool_name": "Bash", "tool_input": {"command": "x"}},
+                                          nested, (nested, nested)) is None
+            assert _target_roots_decision(ed(""), nested, (nested, nested)) is None
+            _resolve_target_roots_src = None
+            assert _target_roots_decision(ed(docs), nested, (nested, nested)) is None
+        finally:
+            _resolve_target_roots_src = saved
+        # mode worktree (C8) par la seconde decision : cwd = depot imbrique DANS le worktree
+        _wt_battle_json(main, wt)
+        wsub = wt / "vendor" / "wsub"
+        wsub.mkdir(parents=True)
+        git("init", str(wsub))
+        code, err = _run_hook(ed(str(main / "src" / "x")), wsub)
+        assert code == 2 and "protege" in err, (code, err)
+        assert _run_hook(ed(str(wt / "src" / "x")), wsub)[0] == 0
+        assert _run_hook(ed(str(wt / "docs" / "x")), wsub)[0] == 2
+    _with_wt(bs, "_t_guard_target_roots_s4", body)
+
+
 def _session_repo(bs, root: Path, pointer: str = "B", worktree_a: Path | None = None) -> None:
     """Fixture GH#170 : battles `A` (allow `src/**`) et `B` (allow `docs/**`), pointeur sur `pointer`,
     session `sidA` liee a A, `sidB` liee a B. `worktree_a` : A en mode worktree (bloc `worktree`)."""
@@ -3587,6 +3721,7 @@ def _self_test() -> int:
     _t_guard_wt_main_session(battle_state)
     _t_guard_wt_owner_vs_pointer(battle_state)
     _t_guard_sessions(battle_state)
+    _t_guard_target_roots_s4(battle_state)
 
     print("OK: guard self-test passed", file=sys.stderr)
     return 0
