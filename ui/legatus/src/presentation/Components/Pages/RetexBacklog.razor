@@ -87,7 +87,7 @@ else
     protected override async Task OnInitializedAsync()
     {
         _entries = await RetexJournalReader.ReadAsync();
-        Watcher.Changed += OnChanged;
+        Watcher.RetexChanged += OnChanged;
     }
 
     private void OnChanged()
@@ -97,7 +97,7 @@ else
             StateHasChanged();
         });
 
-    public void Dispose() => Watcher.Changed -= OnChanged;
+    public void Dispose() => Watcher.RetexChanged -= OnChanged;
 
     // Group by plugin (name asc); within a group, most severe first, then newest. The
     // Résolus switch decides whether tombstoned entries are included at all.

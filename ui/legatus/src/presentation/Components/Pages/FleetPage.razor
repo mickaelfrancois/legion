@@ -83,10 +83,10 @@ else
                     <MudText Typo="Typo.caption">@FormatUpdated(context.Updated)</MudText>
                 </MudTd>
                 <MudTd DataLabel="PR">
-                    @if (context.PrUrl is { Length: > 0 } url)
+                    @if (LinkPolicy.SafeHttpUrl(context.PrUrl) is { } url)
                     {
                         <MudIconButton Icon="@Icons.Material.Filled.OpenInNew" Size="Size.Small"
-                                       Href="@url" Target="_blank" />
+                                       Href="@url" Target="_blank" rel="noopener noreferrer" />
                     }
                 </MudTd>
             </RowTemplate>
@@ -117,7 +117,16 @@ else
     private void OpenBattle(TableRowClickEventArgs<FleetEntry> args)
     {
         if (args.Item is { Id.Length: > 0 } entry)
-            Nav.NavigateTo($"/battle/{entry.Id}");
+            Nav.NavigateTo(BattleUrl(entry));
+    }
+
+    // The route carries the full identity (repo_path::id): id in the path, repo_path in ?repo=.
+    private static string BattleUrl(FleetEntry entry)
+    {
+        var url = $"/battle/{Uri.EscapeDataString(entry.Id)}";
+        return entry.RepoPath is { Length: > 0 } repoPath
+            ? $"{url}?repo={Uri.EscapeDataString(repoPath)}"
+            : url;
     }
 
     // Default view keeps what's still live plus today's closures; the History switch adds

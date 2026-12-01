@@ -15,12 +15,12 @@ public sealed class UsageReader
             return [];
 
         var records = new List<UsageRecord>();
-        string[] lines;
+        IReadOnlyList<string> lines;
         try
         {
-            lines = await File.ReadAllLinesAsync(path, ct);
+            lines = await SharedFile.ReadAllLinesAsync(path, ct);
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             return records;
         }
